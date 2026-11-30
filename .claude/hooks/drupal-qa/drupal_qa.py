@@ -148,6 +148,19 @@ def run(argv, cwd=None, timeout=300, stdin=None):
         return 124, "", "timed out after %ss" % timeout
 
 
+def failure_text(text, limit=400):
+    """The informative part of a failed tool run.
+
+    Tools print the exception first and their usage help after it, so the
+    first line that names an error beats the end of the output.
+    """
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    for l in lines:
+        if re.search(r"Exception|Error|error:|Fatal|Failed|failed", l):
+            return l[:limit]
+    return " ".join(lines)[-limit:]
+
+
 def parse_json(opener, *texts):
     """First JSON object ({) or array ([) in the outputs (tools mix in noise)."""
     for text in texts:
@@ -286,6 +299,15 @@ class Project:
         self.docroot = docroot
         self.ext_root = ext_root
         self.ddev = bool(site_root) and self._ddev_running(site_root)
+        self.ddev_down = bool(site_root) and not self.ddev and os.path.isfile(
+            os.path.join(site_root, ".ddev", "config.yaml"))
+
+    def ddev_hint(self):
+        """Why a host run may fail when the site's DDEV project is not up."""
+        if not self.ddev_down:
+            return ""
+        return (" (the site's DDEV project is not running, so this ran on the host, where "
+                "container-only paths and symlinks do not resolve: ddev start)")
 
     @property
     def root(self):
@@ -569,7 +591,8 @@ class Report:
             m = re.search(r" \[([^\]]+)\] ", e)
             if m:
                 tools[m.group(1)] = tools.get(m.group(1), 0) + 1
-        return {"errors": tools, "warnings": len(self.warnings), "notrun": len(self.notrun)}
+        return {"errors": tools, "warnings": len(self.warnings), "notrun": len(self.notrun),
+                "notrun_tools": sorted({n.split(":")[0].split(" (")[0] for n in self.notrun})}
 
     def skip(self, tool, why):
         entry = "%s: %s" % (tool, why)
@@ -691,7 +714,7 @@ def check_phpcs(project, path, changed, rep):
     try:
         data = parse_json("{", out)
     except ValueError:
-        rep.skip("phpcs", "could not run: " + (err or out).strip()[:300])
+        rep.skip("phpcs", "could not run: " + failure_text(err + "\n" + out) + project.ddev_hint())
         return
     rep.ran.append(label)
     for fdata in data.get("files", {}).values():
@@ -934,7 +957,7 @@ def _phpstan_analyse(project, tool, wrapper, tpaths):
     try:
         return parse_json("{", out), None
     except ValueError:
-        return None, (err or out).strip()[-400:]
+        return None, failure_text(err + "\n" + out)
 
 
 def _messages_by_file(data, tpath_to_host):
@@ -1035,7 +1058,7 @@ def check_phpstan(project, files, changed_map, rep, bases=None):
             if staged:
                 base_data = _phpstan_analyse(project, tool, wrapper, list(staged))[0]
         if data is None:
-            rep.skip("phpstan", "could not run: " + failure)
+            rep.skip("phpstan", "could not run: " + failure + project.ddev_hint())
             continue
         label = os.path.basename(cfg) if cfg else "synthesized level %d" % SYNTH_PHPSTAN_LEVEL
         if ci_project(group[0]):
@@ -1841,6 +1864,13 @@ def cmd_report(days):
     if tools:
         out.append("Findings that blocked, by tool: " + ", ".join(
             "%s %d" % kv for kv in sorted(tools.items(), key=lambda kv: -kv[1])))
+    notrun = {}
+    for e in events:
+        for tool in e.get("notrun_tools") or []:
+            notrun[tool] = notrun.get(tool, 0) + 1
+    if notrun:
+        out.append("Checks that could not run, by tool (runs): " + ", ".join(
+            "%s %d" % kv for kv in sorted(notrun.items(), key=lambda kv: -kv[1])))
     asked, skipped, loaded = {}, {}, {}
     for e in events:
         for s in e.get("asked") or []:

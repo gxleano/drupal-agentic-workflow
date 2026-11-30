@@ -140,6 +140,22 @@ qa stop '{"session_id": "stop1", "stop_hook_active": false}'
 qa stop '{"session_id": "nothing-edited", "stop_hook_active": false}'
 [[ "$rc" -eq 0 ]] && ok "skips sessions that edited nothing" || bad "skips sessions that edited nothing (exit $rc)"
 
+echo "── drupal-qa: when a check cannot run ──────────"
+printf 'RuntimeException thrown in ExtensionDiscovery.php: Failed to open stream\n\nanalyse [-c|--configuration CONFIGURATION] [--] [<paths>...]\n' > "$Q/phpstan.json"
+mkdir -p "$Q/.ddev"
+echo 'name: site' > "$Q/.ddev/config.yaml"
+qa post-edit "$(edit_json "$M/src/New.php" broken1)"
+qa stop '{"session_id": "broken1", "stop_hook_active": false}'
+jq -e '.systemMessage | test("RuntimeException thrown") and (test("analyse \\[-c") | not)' <<< "$out" >/dev/null \
+  && ok "names the tool's exception, not its usage help" || bad "names the tool's exception, not its usage help (exit $rc)"
+jq -e '.systemMessage | test("DDEV project is not running")' <<< "$out" >/dev/null \
+  && ok "says when the site's DDEV project is down" || bad "says when the site's DDEV project is down"
+rm -rf "$Q/.ddev"
+rm -f "$Q/phpstan.json"
+out=$(HOME="$TMP/home" DRUPAL_QA_STATE_DIR="$TMP/state" python3 -I "$QA" report 1 2>&1)
+grep -qE "Checks that could not run, by tool \(runs\):.*phpstan [0-9]" <<< "$out" \
+  && ok "report counts checks that could not run, by tool" || bad "report counts checks that could not run, by tool"
+
 echo "── drupal-qa: before git commit ────────────────"
 git_q "$Q" add web/modules/custom/mine/src/New.php
 phpcs_finding 2
