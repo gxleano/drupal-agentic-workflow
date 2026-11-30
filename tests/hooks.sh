@@ -152,6 +152,32 @@ qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git commit -
 qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git status"}}')"
 [[ "$rc" -eq 0 ]] && ok "ignores other git commands" || bad "ignores other git commands (exit $rc)"
 
+echo "── drupal-qa: files changed through Bash ───────"
+bash_json() { jq -cn --arg d "$Q" --arg id "$1" '{session_id: "bash1", tool_use_id: $id, cwd: $d, tool_input: {command: "sed -i x"}}'; }
+phpcs_finding 2  # New.php is already dirty from before the command: it must not count.
+qa pre-git "$(bash_json t1)"
+qa post-bash "$(bash_json t1)"
+[[ "$rc" -eq 0 ]] && ok "ignores files that were already changed before the command" \
+  || bad "ignores files that were already changed before the command (exit $rc)"
+qa pre-git "$(bash_json t2)"
+printf '<?php\n\n/**\n * E.\n */\nfunction mine_e() {}\n' > "$M/src/Bash.php"
+qa post-bash "$(bash_json t2)"
+[[ "$rc" -eq 2 ]] && grep -qF "files that command changed do not pass" "$TMP/err" \
+  && ok "checks a file a Bash command wrote" || bad "checks a file a Bash command wrote (exit $rc)"
+grep -qF "$(realpath_of "$M/src/Bash.php")" "$TMP/state/bash1.edits" \
+  && ok "records it for the Stop gate" || bad "records it for the Stop gate"
+qa post-bash "$(bash_json t3)"
+[[ "$rc" -eq 0 ]] && ok "does nothing without a start mark" || bad "does nothing without a start mark (exit $rc)"
+qa pre-git "$(bash_json t4)"
+mkdir -p "$M/gen"
+for i in $(seq 1 26); do echo '<?php' > "$M/gen/G$i.php"; done
+qa post-bash "$(bash_json t4)"
+[[ "$rc" -eq 0 ]] && jq -e '.hookSpecificOutput.additionalContext | test("26 files changed by one command")' <<< "$out" >/dev/null \
+  && ok "leaves bulk output to the pre-commit gate and says so" \
+  || bad "leaves bulk output to the pre-commit gate and says so (exit $rc)"
+rm -f "$Q/phpcs.json" "$M/src/Bash.php" "$M"/gen/G*.php
+rmdir "$M/gen"
+
 echo "── drupal-qa: skills before Drupal code ────────"
 mkdir -p "$TMP/home/.claude/skills/drupal-expert"
 echo '# Drupal' > "$TMP/home/.claude/skills/drupal-expert/SKILL.md"

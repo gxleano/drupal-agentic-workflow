@@ -10,6 +10,7 @@ model may skip; rules that must never be broken belong here.
 | Drupal QA `pre-git` | PreToolUse | Bash | Runs every check below on the files of a `git commit` / `git push`; blocks while anything fails |
 | Drupal QA `pre-edit` | PreToolUse | Write\|Edit\|MultiEdit | Asks once for the Drupal skills that cover the file, when they are installed |
 | Drupal QA `post-edit` | PostToolUse | Write\|Edit\|MultiEdit | Syntax, phpcs, ESLint, Stylelint and a best-practice scan on the edited file |
+| Drupal QA `post-bash` | PostToolUse | Bash | The same checks on files a Bash command changed (sed, heredocs, scripts) |
 | Drupal QA `skill-used` | PostToolUse | Skill | Remembers which skills the session loaded |
 | Drupal QA `stop` | Stop | — | PHPStan and cspell on every file edited in the session |
 
@@ -60,6 +61,12 @@ Claude is told to say so.
   own ruleset wins — else `Drupal,DrupalPractice`; ESLint and Stylelint from
   Drupal core's `node_modules` with core's configs, or the project's own config
   below the docroot; and a best-practice scan.
+- **After each Bash command:** files in the working directory's repository
+  (and the project's) modified while the command ran, by mtime, get the same
+  per-file checks and count as edited for the Stop gate. Files that were
+  already changed before the command are left alone. More than 25 files from
+  one command (`drush cex`, a generator, a checkout) are taken as generated
+  output: they are reported as not checked and left to the pre-commit gate.
 - **When Claude stops:** PHPStan with the project's `phpstan.neon(.dist)`,
   plus the phpstan-drupal and deprecation-rules includes it lacks (level 6 when
   there is no config at all). Errors the file already had at `HEAD` are

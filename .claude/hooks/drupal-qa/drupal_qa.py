@@ -12,7 +12,10 @@ repository), runs the checks drupal.org CI runs plus a best-practice scan:
              that still has uncommitted changes. Blocks once per stop.
   pre-git    PreToolUse (Bash). On `git commit` / `git push`, everything
              above over the files being committed or pushed. Blocks the
-             command while anything fails.
+             command while anything fails. Also notes when every Bash
+             command starts, for post-bash.
+  post-bash  PostToolUse (Bash). Files the command changed (sed, heredocs,
+             scripts) get the post-edit checks and count for stop.
 
 Only findings on lines that changed (against HEAD, or the push base) count,
 so pre-existing debt never blocks unrelated work, but every line Claude
@@ -1550,7 +1553,97 @@ def _git_files(repo, action, command):
     return [os.path.join(repo, n) for n in out.split()], base
 
 
+BASH_MAX_FILES = 25  # More files from one command: generated output, not hand edits.
+
+
+def _bash_key(data):
+    return "bash-" + re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("tool_use_id") or "last"))
+
+
+def mark_bash_start(data):
+    """Remember when a Bash command started, for post-bash."""
+    try:
+        with open(_state_file(data.get("session_id"), _bash_key(data)), "w") as fh:
+            fh.write(repr(time.time()))
+    except OSError:
+        pass
+
+
+def _files_changed_since(root, start):
+    """Files of the repository at root, modified or added since start."""
+    rc, out, _ = run(["git", "-C", root, "status", "--porcelain", "-z", "-uall"], timeout=60)
+    if rc != 0:
+        return []
+    found, entries, i = [], out.split("\0"), 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        status, name = entry[:2], entry[3:]
+        if status[0] in "RC":
+            i += 1  # The original path of a rename or copy follows.
+        if "D" in status:
+            continue
+        path = os.path.realpath(os.path.join(root, name))
+        try:
+            if os.path.getmtime(path) >= start:
+                found.append(path)
+        except OSError:
+            pass
+    return found
+
+
+def cmd_post_bash(data):
+    """PostToolUse on Bash: treat files the command changed as edits.
+
+    Edits made with sed, heredocs or scripts never reach post-edit, so they
+    would skip both the per-file checks and the Stop gate. Files modified
+    while the command ran (by mtime) are checked and recorded here.
+    """
+    sid = data.get("session_id")
+    marker = _state_file(sid, _bash_key(data))
+    try:
+        with open(marker) as fh:
+            start = float(fh.read())
+        os.unlink(marker)
+    except (OSError, ValueError):
+        return 0
+    roots = set()
+    for d in (data.get("cwd"), os.environ.get("CLAUDE_PROJECT_DIR")):
+        if d and os.path.isdir(d):
+            rc, out, _ = run(["git", "-C", d, "rev-parse", "--show-toplevel"], timeout=20)
+            if rc == 0 and out.strip():
+                roots.add(out.strip())
+    files = []
+    for root in roots:
+        files += [f for f in _files_changed_since(root, start) if lintable(f)]
+    files = [f for f in dict.fromkeys(files) if detect(f)]
+    if not files:
+        return 0
+    rep = Report()
+    if len(files) > BASH_MAX_FILES:
+        rep.skip("checks on Bash output", "%d files changed by one command (generated output?); "
+                 "not checked now, the pre-commit gate checks them" % len(files))
+    else:
+        for f in files:
+            record_edit(sid, f)
+            if not project_has_own_lint_hook(f):
+                check_file(detect(f), f, changed_lines(f), rep)
+    EVENT.update(rep.summary(), files=len(files))
+    rep.notrun = notes_once(sid, rep.notrun)
+    if rep.errors:
+        sys.stderr.write(rep.text("Drupal QA: files that command changed do not pass the checks."))
+        return 2
+    if rep.warnings or rep.notrun:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": rep.text("Drupal QA (files that command changed):")}}))
+    return 0
+
+
 def cmd_pre_git(data):
+    mark_bash_start(data)
     command = (data.get("tool_input") or {}).get("command") or ""
     m = GIT_CMD.search(command)
     if not m:
@@ -1737,9 +1830,10 @@ def main():
         data = {}
     CURRENT_SID = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("session_id") or ""))
     handler = {"post-edit": cmd_post_edit, "stop": cmd_stop, "pre-git": cmd_pre_git,
-               "pre-edit": cmd_pre_edit, "skill-used": cmd_skill_used}.get(mode)
+               "post-bash": cmd_post_bash, "pre-edit": cmd_pre_edit,
+               "skill-used": cmd_skill_used}.get(mode)
     if not handler:
-        sys.stderr.write("usage: drupal_qa.py post-edit|stop|pre-git|pre-edit|skill-used"
+        sys.stderr.write("usage: drupal_qa.py post-edit|post-bash|stop|pre-git|pre-edit|skill-used"
                          "|check <files>|report [days]|sync-ci <job>\n")
         return 0
     if defer_to_project_copy():

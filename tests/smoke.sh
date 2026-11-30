@@ -51,7 +51,7 @@ for h in post-generation-lint.sh post-session-phpstan.sh lib/php-tools.sh; do
   absent "$PROJ/.claude/hooks/$h"                       "former bash hook $h not installed"
 done
 exists "$PROJ/.claude/settings.json"                    "settings.json installed"
-for mode in pre-edit post-edit skill-used stop pre-git; do
+for mode in pre-edit post-edit post-bash skill-used stop pre-git; do
   jq -e --arg m "$mode" '[.. | objects | .command? // empty | select(endswith("drupal_qa.py " + $m))] | length == 1' \
     "$PROJ/.claude/settings.json" >/dev/null && ok "settings.json registers drupal_qa.py $mode" \
                                              || bad "settings.json registers drupal_qa.py $mode"
