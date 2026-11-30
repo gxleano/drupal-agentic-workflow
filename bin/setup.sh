@@ -584,6 +584,20 @@ for old in "${LEGACY_HOOKS[@]}" lib/php-tools.sh; do
   fi
 done
 
+# git's own pre-commit hook runs the same gate for commits made outside
+# Claude Code (by hand, other agents). It never replaces a hook it did not
+# write; the gate prints the lines to add instead.
+if git -C "$TARGET_DIR" rev-parse --git-dir &>/dev/null && command -v python3 &>/dev/null; then
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "  ${GRAY}(dry-run) Would install git's pre-commit hook${RESET}"
+  elif out=$(python3 -I "$QA_DEST/drupal_qa.py" install-git-hook "$TARGET_DIR" 2>&1); then
+    log_installed "git pre-commit hook (Drupal QA gate)"
+    INSTALLED=$((INSTALLED + 1))
+  else
+    warn "git pre-commit hook not installed: $out"
+  fi
+fi
+
 # drupal.org CI toolchain: phpcs and PHPStan at the versions drupal.org's
 # GitLab CI installs, only used for projects that include its CI templates.
 if [[ -f "$TARGET_DIR/.gitlab-ci.yml" ]] && grep -q 'include.drupalci.main.yml' "$TARGET_DIR/.gitlab-ci.yml"; then

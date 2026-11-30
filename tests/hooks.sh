@@ -182,6 +182,39 @@ qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git commit -
 qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git status"}}')"
 [[ "$rc" -eq 0 ]] && ok "ignores other git commands" || bad "ignores other git commands (exit $rc)"
 
+echo "── drupal-qa: git's own pre-commit hook ────────"
+# The project's copy of the gate, so the hook resolves it from the checkout.
+mkdir -p "$Q/.claude/hooks/drupal-qa"
+cp "$QA" "$Q/.claude/hooks/drupal-qa/drupal_qa.py"
+gitc() { HOME="$TMP/home" DRUPAL_QA_STATE_DIR="$TMP/state" DRUPAL_QA_TOOLCHAIN="$TMP/no-toolchain" \
+  git -C "$Q" -c user.email=t@example.com -c user.name=t "$@"; }
+HOME="$TMP/home" python3 -I "$Q/.claude/hooks/drupal-qa/drupal_qa.py" install-git-hook "$Q" >/dev/null
+HOOK="$Q/.git/hooks/pre-commit"
+[[ -x "$HOOK" ]] && grep -qF 'git rev-parse --show-toplevel)/.claude/hooks/drupal-qa/drupal_qa.py' "$HOOK" \
+  && ok "installs a pre-commit hook that runs the checkout's own gate" \
+  || bad "installs a pre-commit hook that runs the checkout's own gate"
+git_q "$Q" add web/modules/custom/mine/src/New.php
+rm -f "$TMP/state/passed-trees.json"  # The pre-git section above passed this same content.
+phpcs_finding 2
+rc=0; gitc commit -q -m "by hand" >/dev/null 2>"$TMP/err" || rc=$?
+[[ "$rc" -ne 0 ]] && grep -qF "staged files do not pass" "$TMP/err" \
+  && ok "stops a commit made outside Claude Code" || bad "stops a commit made outside Claude Code (exit $rc)"
+qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git commit -m wip"}}')"
+rm -f "$Q/phpcs.json"
+qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git commit -m wip"}}')"
+phpcs_finding 2  # Would fail again, but this exact staged content just passed pre-git.
+rc=0; gitc commit -q -m "after pre-git" >/dev/null 2>"$TMP/err" || rc=$?
+[[ "$rc" -eq 0 ]] && ok "does not check again what pre-git just passed" \
+  || bad "does not check again what pre-git just passed (exit $rc: $(cat "$TMP/err"))"
+[[ "$rc" -eq 0 ]] && git_q "$Q" reset -q --soft HEAD~1  # Later sections expect New.php uncommitted.
+rm -f "$Q/phpcs.json"
+echo '#!/bin/sh' > "$HOOK"
+out=$(HOME="$TMP/home" python3 -I "$Q/.claude/hooks/drupal-qa/drupal_qa.py" install-git-hook "$Q") && rc=0 || rc=$?
+[[ "$rc" -eq 1 ]] && grep -qF "is not ours" <<< "$out" && [[ "$(cat "$HOOK")" == "#!/bin/sh" ]] \
+  && ok "never overwrites someone else's pre-commit hook" || bad "never overwrites someone else's pre-commit hook (exit $rc)"
+rm -f "$HOOK"
+rm -rf "$Q/.claude"
+
 echo "── drupal-qa: files changed through Bash ───────"
 bash_json() { jq -cn --arg d "$Q" --arg id "$1" '{session_id: "bash1", tool_use_id: $id, cwd: $d, tool_input: {command: "sed -i x"}}'; }
 phpcs_finding 2  # New.php is already dirty from before the command: it must not count.

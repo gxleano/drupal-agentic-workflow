@@ -152,6 +152,15 @@ before=$(cat "$S")
 jq -e '[.. | objects | .command? // empty] | index("node other.cjs")' "$S" >/dev/null \
   && ok "--force still keeps the project's own hooks" || bad "--force still keeps the project's own hooks"
 
+echo "── git pre-commit hook ─────────────────────────"
+GITP="$TMP/git-project"
+new_project "$GITP" '{ "require": { "drupal/core-recommended": "^11" } }'
+git -C "$GITP" init -q
+"$DAW" install "$GITP" --skip-tools >/dev/null 2>&1
+[[ -x "$GITP/.git/hooks/pre-commit" ]] && grep -qF "drupal_qa.py\" git-pre-commit" "$GITP/.git/hooks/pre-commit" \
+  && ok "installs git's pre-commit hook in a git repository" || bad "installs git's pre-commit hook in a git repository"
+absent "$PROJ/.git"                                     "a folder that is not a git repository gets no .git"
+
 echo "── project set up with the former bash hooks ───"
 OLD="$TMP/old-hooks"
 new_project "$OLD" '{ "require": { "drupal/core-recommended": "^11" } }'

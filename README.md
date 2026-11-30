@@ -8,7 +8,8 @@ project:
   ESLint, Stylelint and a best-practice scan on every edited file; PHPStan and
   cspell when Claude finishes a turn; all of it again before `git commit` and
   `git push`; optionally the module's Unit and Kernel tests when Claude
-  stops. Only the lines Claude changed count, so existing debt never
+  stops. git's own `pre-commit` hook runs the same gate for commits made
+  by hand or by other agents. Only the lines Claude changed count, so existing debt never
   blocks unrelated work. The gate checks and blocks; it does not reformat
   (no phpcbf, no Prettier). See `.claude/hooks/README.md`.
 - **The checks drupal.org's CI runs, working out of the box:** Coder and

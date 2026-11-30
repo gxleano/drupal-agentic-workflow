@@ -147,6 +147,20 @@ the command, for example:
 }
 ```
 
+### git's own pre-commit hook
+
+The Claude Code hooks only see what Claude does. `drupal_qa.py
+install-git-hook [repo]` (run by `daw install`) adds git's `pre-commit`
+hook, so commits made by hand or by other agents pass the same gate on the
+staged files. It respects `core.hooksPath` and worktrees, resolves the gate
+from the checkout being committed, and never replaces a `pre-commit` hook it
+did not write: it prints the two lines to add instead.
+
+When Claude commits, the `pre-git` hook already checked the staged content.
+It records that content's tree hash, and git's hook skips the same tree for
+the next 10 minutes, so nothing runs twice. Skip the hook once with
+`git commit --no-verify`.
+
 ### One copy per project
 
 The same script can also be registered as a user-level hook in
@@ -160,4 +174,5 @@ runs twice.
 python3 .claude/hooks/drupal-qa/drupal_qa.py check <file>...   # every line counts
 python3 .claude/hooks/drupal-qa/drupal_qa.py report [days]     # blocks, findings, skills, timings
 python3 .claude/hooks/drupal-qa/drupal_qa.py sync-ci <job URL> # re-pin the CI toolchain
+python3 .claude/hooks/drupal-qa/drupal_qa.py install-git-hook [repo] # git's pre-commit hook
 ```

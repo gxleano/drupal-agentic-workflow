@@ -1799,6 +1799,116 @@ def cmd_post_bash(data):
     return 0
 
 
+PASSED_TTL = 600  # Seconds a passed staged tree stays trusted by the git hook.
+
+
+def _staged_tree(repo):
+    """Hash of the staged content (the tree a commit would record), or None."""
+    rc, out, _ = run(["git", "-C", repo, "write-tree"], timeout=60)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+def _passed_file():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    return os.path.join(STATE_DIR, "passed-trees.json")
+
+
+def remember_passed_tree(repo):
+    """Note that the staged content of repo passed, so the git hook skips it."""
+    tree = _staged_tree(repo)
+    if not tree:
+        return
+    try:
+        with open(_passed_file()) as fh:
+            passed = json.load(fh)
+    except (OSError, ValueError):
+        passed = {}
+    now = time.time()
+    passed = {k: v for k, v in passed.items() if now - v[1] < PASSED_TTL}
+    passed[repo] = [tree, now]
+    try:
+        with open(_passed_file(), "w") as fh:
+            json.dump(passed, fh)
+    except OSError:
+        pass
+
+
+def tree_recently_passed(repo, tree):
+    try:
+        with open(_passed_file()) as fh:
+            entry = json.load(fh).get(repo)
+    except (OSError, ValueError):
+        return False
+    return bool(entry) and entry[0] == tree and time.time() - entry[1] < PASSED_TTL
+
+
+def cmd_git_pre_commit():
+    """git's own pre-commit hook: the commit gate for every committer.
+
+    Covers commits made by hand or by other agents, which never reach the
+    Claude Code hooks. Skips content that the Claude Code pre-git hook
+    passed moments ago. Exit 1 makes git abort the commit.
+    """
+    rc, out, _ = run(["git", "rev-parse", "--show-toplevel"], timeout=20)
+    if rc != 0:
+        return 0
+    repo = out.strip()
+    files, _ = _git_files(repo, "commit", "")
+    files = [os.path.realpath(f) for f in files if lintable(os.path.realpath(f))]
+    files = [f for f in files if detect(f)]
+    if not files:
+        return 0
+    tree = _staged_tree(repo)
+    if tree and tree_recently_passed(repo, tree):
+        EVENT.update(cached=True)
+        return 0
+    rep = run_batch(files, lambda f: "HEAD")
+    EVENT.update(rep.summary(), files=len(files))
+    if rep.errors:
+        sys.stderr.write(rep.text("Drupal QA: the staged files do not pass the checks. Fix them, "
+                                  "or skip this hook once with git commit --no-verify.") + "\n")
+        return 1
+    if rep.warnings or rep.notrun:
+        sys.stderr.write(rep.text("Drupal QA:") + "\n")
+    return 0
+
+
+GIT_HOOK_MARK = "# drupal-qa gate"
+
+
+def cmd_install_git_hook(target):
+    """Install git's pre-commit hook in the repository at target."""
+    rc, out, _ = run(["git", "-C", target, "rev-parse", "--show-toplevel"], timeout=20)
+    if rc != 0:
+        print("Not a git repository: %s" % target)
+        return 1
+    repo = out.strip()
+    rc, out, _ = run(["git", "-C", repo, "rev-parse", "--git-path", "hooks"], timeout=20)
+    hooks_dir = os.path.join(repo, out.strip()) if rc == 0 else os.path.join(repo, ".git", "hooks")
+    hook = os.path.join(hooks_dir, "pre-commit")
+    me = os.path.abspath(__file__)
+    real_repo = os.path.realpath(repo) + os.sep
+    if os.path.realpath(me).startswith(real_repo):
+        # Inside the repository: resolve from the checkout being committed,
+        # so every worktree runs its own copy.
+        script = '"$(git rev-parse --show-toplevel)/%s"' % os.path.relpath(os.path.realpath(me), real_repo)
+    else:
+        script = shlex.quote(me)
+    line = "python3 -I %s git-pre-commit || exit 1" % script
+    if os.path.isfile(hook):
+        with open(hook) as fh:
+            current = fh.read()
+        if GIT_HOOK_MARK not in current:
+            print("%s exists and is not ours. Add these lines to it:\n%s\n%s" % (hook, GIT_HOOK_MARK, line))
+            return 1
+    os.makedirs(hooks_dir, exist_ok=True)
+    with open(hook, "w") as fh:
+        fh.write("#!/bin/sh\n%s\n# Skip once with: git commit --no-verify\n%s\n" % (GIT_HOOK_MARK, line))
+    os.chmod(hook, 0o755)
+    print("Installed %s" % hook)
+    return 0
+
+
 def cmd_pre_git(data):
     mark_bash_start(data)
     command = (data.get("tool_input") or {}).get("command") or ""
@@ -1831,6 +1941,8 @@ def cmd_pre_git(data):
         sys.stderr.write(rep.text("Drupal QA blocked `git %s`: the %s files do not pass the checks."
                                   % (m.group(2), "staged" if m.group(2) == "commit" else "pushed")))
         return 2
+    if m.group(2) == "commit" and not re.search(r"\scommit\b.*\s(-a|--all|-\w*a\w*)\b", command):
+        remember_passed_tree(repo)
     if rep.warnings or rep.notrun:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -1876,7 +1988,7 @@ def cmd_report(days):
         return 0
     out = ["Drupal QA, last %d days: %d events in %d sessions" % (
         days, len(events), len({e.get("sid") for e in events}))]
-    for name in ("pre-edit", "post-edit", "stop", "pre-git", "skill-used"):
+    for name in ("pre-edit", "post-edit", "post-bash", "stop", "pre-git", "git-pre-commit", "skill-used"):
         evs = [e for e in events if e.get("event") == name]
         if not evs:
             continue
@@ -1983,6 +2095,19 @@ def main():
         return 1 if rep.errors else 0
     if mode == "report":
         return cmd_report(int(sys.argv[2]) if len(sys.argv) > 2 else 14)
+    if mode == "git-pre-commit":
+        start = time.time()
+        try:
+            rc = cmd_git_pre_commit()
+        except Exception as e:  # A broken gate must say so, not pass silently.
+            sys.stderr.write("Drupal QA pre-commit crashed (%s: %s). Checks did NOT run.\n"
+                             % (type(e).__name__, e))
+            rc = 1
+        if EVENT:
+            log_event(mode, rc, time.time() - start)
+        return rc
+    if mode == "install-git-hook":
+        return cmd_install_git_hook(sys.argv[2] if len(sys.argv) > 2 else os.getcwd())
     if mode == "sync-ci":
         if len(sys.argv) < 3:
             sys.stderr.write("usage: drupal_qa.py sync-ci <composer job URL or saved log>\n")
@@ -1998,6 +2123,7 @@ def main():
                "skill-used": cmd_skill_used}.get(mode)
     if not handler:
         sys.stderr.write("usage: drupal_qa.py post-edit|post-bash|stop|pre-git|pre-edit|skill-used"
+                         "|git-pre-commit|install-git-hook [repo]"
                          "|check <files>|report [days]|sync-ci <job>\n")
         return 0
     if defer_to_project_copy():
