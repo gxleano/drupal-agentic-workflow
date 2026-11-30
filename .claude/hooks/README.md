@@ -70,7 +70,15 @@ Claude is told to say so.
 - **When Claude stops:** PHPStan with the project's `phpstan.neon(.dist)`,
   plus the phpstan-drupal and deprecation-rules includes it lacks (level 6 when
   there is no config at all). Errors the file already had at `HEAD` are
-  subtracted, so only new ones count. Then cspell with core's dictionaries,
+  subtracted, so only new ones count. A module edited in a git worktree that
+  lives in the site but outside the docroot (for example
+  `worktrees/<module>-<issue>`) gets its `src/` and `tests/src/` added as
+  `scanDirectories`, so PHPStan sees the classes and constants the worktree
+  adds. phpstan-drupal still loads the docroot copy of the module first, so
+  a method the worktree adds to a class that also exists there can be
+  reported as undefined until that change is committed in the worktree.
+  A worktree outside the site cannot be analysed at all: DDEV does not see
+  it. Then cspell with core's dictionaries,
   the module's machine-name parts and its `.cspell-project-words.txt`. It
   blocks once; on the follow-up stop (`stop_hook_active`) it only reports, so
   pre-existing errors cannot trap Claude in a loop. Only files Claude edited in

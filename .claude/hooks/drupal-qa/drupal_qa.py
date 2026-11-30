@@ -916,7 +916,32 @@ def _phpstan_config(project, path):
     return cfg
 
 
-def _phpstan_wrapper(project, cfg):
+def _outside_docroot_scan_dirs(project, files):
+    """src/ and tests/src/ of extensions edited outside the site's docroot.
+
+    A git worktree of a module kept next to the site (for example
+    worktrees/<module>-<issue>) is not discovered by phpstan-drupal, which
+    loads the module from the docroot instead. Scanning the worktree's own
+    folders lets PHPStan find what the worktree adds (new classes,
+    constants). Members added to a class that also exists in the docroot
+    copy can still resolve against that copy.
+    """
+    if not project.site_root:
+        return []
+    docroot = os.path.realpath(os.path.join(project.site_root, project.docroot)) + os.sep
+    dirs = []
+    for f in files:
+        ext = extension_root(f, project.root)
+        if not ext or os.path.realpath(ext).startswith(docroot):
+            continue
+        for sub in ("src", os.path.join("tests", "src")):
+            d = os.path.join(ext, sub)
+            if os.path.isdir(d) and project.tpath(d) not in dirs:
+                dirs.append(project.tpath(d))
+    return dirs
+
+
+def _phpstan_wrapper(project, cfg, scan_dirs=()):
     """Config text: the project's own config plus the Drupal extensions it lacks."""
     drupal_ext = project.vendor_file("mglaman/phpstan-drupal/extension.neon")
     if not cfg and not drupal_ext:
@@ -945,6 +970,8 @@ def _phpstan_wrapper(project, cfg):
     if project.site_root and drupal_ext and "drupal_root" not in own:
         params += ["  drupal:", "    drupal_root: " + project.tpath(
             os.path.join(project.site_root, project.docroot))]
+    if scan_dirs:
+        params += ["  scanDirectories:"] + ["    - " + d for d in scan_dirs]
     if params:
         lines += ["parameters:"] + params
     return "\n".join(lines) + "\n"
@@ -1039,7 +1066,7 @@ def check_phpstan(project, files, changed_map, rep, bases=None):
     for f in php_files:
         groups.setdefault(_phpstan_config(project, f), []).append(f)
     for cfg, group in groups.items():
-        text = _phpstan_wrapper(project, cfg)
+        text = _phpstan_wrapper(project, cfg, _outside_docroot_scan_dirs(project, group))
         if text is None:
             rep.skip("phpstan", "no phpstan.neon and phpstan-drupal is not installed")
             continue

@@ -63,7 +63,7 @@ echo '<?php' > "$Q/web/core/lib/Drupal.php"
 printf 'name: Mine\ntype: module\ncore_version_requirement: ^11\n' > "$M/mine.info.yml"
 echo 'parameters: {}' > "$Q/phpstan.neon"
 printf '#!/usr/bin/env bash\nif [ -f "%s/phpcs.json" ]; then cat "%s/phpcs.json"; else echo "{\\"files\\": {}}"; fi\n' "$Q" "$Q" > "$Q/vendor/bin/phpcs"
-printf '#!/usr/bin/env bash\nif [ -f "%s/phpstan.json" ]; then cat "%s/phpstan.json"; else echo "{\\"files\\": {}, \\"errors\\": []}"; fi\n' "$Q" "$Q" > "$Q/vendor/bin/phpstan"
+printf '#!/usr/bin/env bash\nprev=""; for a in "$@"; do [ "$prev" = "-c" ] && cp "$a" "%s/last.neon"; prev="$a"; done\nif [ -f "%s/phpstan.json" ]; then cat "%s/phpstan.json"; else echo "{\\"files\\": {}, \\"errors\\": []}"; fi\n' "$Q" "$Q" "$Q" > "$Q/vendor/bin/phpstan"
 chmod +x "$Q/vendor/bin/phpcs" "$Q/vendor/bin/phpstan"
 printf '<?php\n\n/**\n * A.\n */\nfunction mine_a() {}\n' > "$M/src/Tracked.php"
 git_q "$Q" init
@@ -139,6 +139,20 @@ qa stop '{"session_id": "stop1", "stop_hook_active": false}'
 [[ "$rc" -eq 0 ]] && ok "passes once PHPStan is clean" || bad "passes once PHPStan is clean (exit $rc)"
 qa stop '{"session_id": "nothing-edited", "stop_hook_active": false}'
 [[ "$rc" -eq 0 ]] && ok "skips sessions that edited nothing" || bad "skips sessions that edited nothing (exit $rc)"
+
+echo "── drupal-qa: a module worktree next to the site ─"
+grep -q "scanDirectories" "$Q/last.neon" && bad "no scanDirectories for a module inside the docroot" \
+                                         || ok "no scanDirectories for a module inside the docroot"
+WT="$Q/worktrees/mine-1"
+mkdir -p "$WT/src" "$WT/tests/src"
+cp "$M/mine.info.yml" "$WT/"
+printf '<?php\n\n/**\n * W.\n */\nfunction mine_w() {}\n' > "$WT/src/W.php"
+qa post-edit "$(edit_json "$WT/src/W.php" wt1)"
+qa stop '{"session_id": "wt1", "stop_hook_active": false}'
+grep -qF "$(realpath_of "$WT")/src" "$Q/last.neon" && grep -qF "$(realpath_of "$WT")/tests/src" "$Q/last.neon" \
+  && ok "scans a worktree's own src/ and tests/src/ so PHPStan sees what it adds" \
+  || bad "scans a worktree's own src/ and tests/src/ so PHPStan sees what it adds"
+rm -rf "$Q/worktrees"
 
 echo "── drupal-qa: when a check cannot run ──────────"
 printf 'RuntimeException thrown in ExtensionDiscovery.php: Failed to open stream\n\nanalyse [-c|--configuration CONFIGURATION] [--] [<paths>...]\n' > "$Q/phpstan.json"
