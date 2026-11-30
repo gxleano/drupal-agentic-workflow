@@ -4,22 +4,19 @@ Hooks are the deterministic part of the workflow: Claude Code runs them every
 time, whatever the model decides. Instructions in AGENTS.md are guidelines the
 model may skip; rules that must never be broken belong here.
 
-| Hook | Event | Matcher | Script | Effect |
-|------|-------|---------|--------|--------|
-| Pre-Bash Guard | PreToolUse | Bash | `pre-bash-guard.sh` | Blocks destructive commands and secrets reaching git |
-| Post-Generation Lint | PostToolUse | Write\|Edit | `post-generation-lint.sh` | Auto-fixes and lints the edited file |
-| Post-Session PHPStan | Stop | — | `post-session-phpstan.sh` | Analyses changed PHP when Claude finishes a turn |
+| Hook | Event | Matcher | Effect |
+|------|-------|---------|--------|
+| Pre-Bash Guard | PreToolUse | Bash | Blocks destructive commands and secrets reaching git |
+| Drupal QA `pre-git` | PreToolUse | Bash | Runs every check below on the files of a `git commit` / `git push`; blocks while anything fails |
+| Drupal QA `pre-edit` | PreToolUse | Write\|Edit\|MultiEdit | Asks once for the Drupal skills that cover the file, when they are installed |
+| Drupal QA `post-edit` | PostToolUse | Write\|Edit\|MultiEdit | Syntax, phpcs, ESLint, Stylelint and a best-practice scan on the edited file |
+| Drupal QA `skill-used` | PostToolUse | Skill | Remembers which skills the session loaded |
+| Drupal QA `stop` | Stop | — | PHPStan and cspell on every file edited in the session |
 
 Exit code 2 sends the hook's stderr back to Claude. Any other non-zero exit is
-a non-blocking error that Claude Code ignores, so the two PHP hooks turn any
-unexpected exit (a missing `lib/`, a failing command under `set -e`) into
-exit 2 with a note instead of failing silently. `tests/hooks.sh` in the
-workflow repo covers each one.
-
-`lib/php-tools.sh` is shared by the two PHP hooks and must be installed next
-to them. It resolves phpcs, phpcbf and phpstan in this order: DDEV
-(`ddev exec`, when `ddev describe` reports the project running) → `vendor/bin` → `$PATH` → the
-global Composer bin directory.
+a non-blocking error that Claude Code ignores, so the Drupal QA gate catches
+its own crashes and says the checks did not run instead of failing silently.
+`tests/hooks.sh` in the workflow repo covers each hook.
 
 ## Pre-Bash Guard
 
@@ -40,55 +37,87 @@ Blocks, with exit 2:
 It pattern-matches command strings: a guardrail against accidents, not a
 sandbox.
 
-## Post-Generation Lint
+## Drupal QA gate
 
-Runs on the file Claude just wrote or edited:
+`drupal-qa/drupal_qa.py` (Python 3.8+, standard library only). It only acts on
+files that belong to a Drupal codebase: a site with core checked out, or a
+standalone module, theme or profile repository. Vendor, contrib, core,
+`node_modules` and build output are skipped.
 
-- **PHP** (`.php .module .theme .install .inc .profile .test`): phpcbf, then
-  phpcs with `-s`. Uses the project's `phpcs.xml(.dist)` if present, else
-  `Drupal,DrupalPractice`. When phpcbf rewrote the file and phpcs is clean,
-  Claude gets a note (as context, exit 0) to re-read the file before editing
-  it again.
-- **Inside the docroot, with Drupal core's JS tools installed** (`daw
-  install` runs `yarn install` in core): core's own Prettier, ESLint,
-  Stylelint and cspell, configured the way drupal.org's GitLab CI runs them —
-  ESLint with `core/.eslintrc.passing.json`, Stylelint with
-  `core/.stylelintrc.json`, Prettier with `core/.prettierrc.json`, and cspell
-  with gitlab_templates' default config (built-in and core dictionaries,
-  flagged words, the machine-name parts of the module's `.info.yml` files,
-  the module's own `.cspell.json` and `.cspell-project-words.txt`). A config
-  of the project's own below the docroot wins over core's. Under DDEV they
-  run in the container.
-- **Elsewhere, or without core's tools**: the project's own Prettier, ESLint
-  and Stylelint (`npx --no-install`, so nothing is downloaded), only where a
-  config file sits between the file and the project root. A linter that
-  cannot load its config is reported, not sent back as a code error.
-- **Twig/YAML/JSON**: Prettier. Drupal config and definition YAML is never
-  reformatted (`drush cex` would undo it).
+**Only changed lines count.** Findings are compared against `HEAD` (or the
+push base for `git push`), so debt already in the file never blocks unrelated
+work, but every line Claude touches has to be clean. Syntax errors always
+count. A new, untracked file counts in full.
 
-Skipped: `vendor/`, `node_modules/`, core, contrib and profiles.
+**A check that cannot run is reported as "not run", never as passed**, and
+Claude is told to say so.
 
-**Git submodules** hold upstream projects with their own standards: their
-files are checked with phpcs (and ESLint/Stylelint) against the submodule's
-own `phpcs.xml(.dist)`, else `Drupal,DrupalPractice`, but never auto-fixed by
-phpcbf or Prettier.
+### What runs where
 
-## Post-Session PHPStan
+- **After each edit:** `php -l`; YAML parsed with Drupal's own parser
+  options; Twig parsed by the site's Twig service (needs a running DDEV site
+  with Drush); phpcs with the nearest `phpcs.xml(.dist)` — a git submodule's
+  own ruleset wins — else `Drupal,DrupalPractice`; ESLint and Stylelint from
+  Drupal core's `node_modules` with core's configs, or the project's own config
+  below the docroot; and a best-practice scan.
+- **When Claude stops:** PHPStan with the project's `phpstan.neon(.dist)`,
+  plus the phpstan-drupal and deprecation-rules includes it lacks (level 6 when
+  there is no config at all). Errors the file already had at `HEAD` are
+  subtracted, so only new ones count. Then cspell with core's dictionaries,
+  the module's machine-name parts and its `.cspell-project-words.txt`. It
+  blocks once; on the follow-up stop (`stop_hook_active`) it only reports, so
+  pre-existing errors cannot trap Claude in a loop. Only files Claude edited in
+  this session are checked.
+- **Before `git commit` / `git push`:** all of the above over the staged or
+  pushed files.
 
-Runs `phpstan analyse` on PHP files changed in the working tree (under
-`web/modules/custom/` on a site; anywhere in a standalone module repo),
-including files changed inside git submodules and new, untracked files.
-Only the files Claude wrote or edited in the current session count: the lint
-hook keeps that list (in `$TMPDIR`, per `session_id`), so someone else's
-uncommitted work does not come back at every turn. Edits made through shell
-commands are not on the list; without a session id, every changed file
-counts. Uses
-the project's `phpstan.neon(.dist)`; a standalone repo without one gets a
-temporary level-1 config.
+### Best-practice scan
 
-- Clean → exit 0.
-- Errors, or PHPStan cannot run at all (for example a broken config) → exit 2
-  once, so Claude sees it. A broken config is labelled as such, not as a code
-  error.
-- On the follow-up stop (`stop_hook_active`) it only reports, so files with
-  pre-existing errors cannot trap Claude in a loop.
+Blocks: `eval()`, shell execution functions, superglobals, `unserialize()`
+without `allowed_classes`, `extract()`, debug output (`var_dump`, `dpm`,
+`kint`, `console.log`, `debugger`, Twig `dump`), the removed `db_*()` API, SQL
+built by string concatenation, `\Drupal::` in a class under `src/`, and entity
+queries without `->accessCheck()`.
+
+Warns (Claude has to justify the code to the user): `Markup::create($var)`,
+`#markup` from a variable, `innerHTML`, `|raw`, `!important`, and any
+`phpcs:ignore`, `@phpstan-ignore`, `eslint-disable` or `stylelint-disable`.
+
+### Tools
+
+From the project, in this order: `ddev exec` when the site's DDEV project is
+running, then `vendor/bin`, `$PATH` and the global Composer bin directory.
+
+**drupal.org contrib projects** (a `.gitlab-ci.yml` that includes
+`include.drupalci.main.yml`) are checked the way drupal.org's GitLab CI checks
+them: its `SKIP_*` and `_*_EXTRA` variables, its default phpcs ruleset and
+cspell config (`drupal-qa/ci/`), and phpcs from `drupal-qa/toolchain/`, pinned
+to the versions the CI installs. Install it once with
+`composer install --working-dir=.claude/hooks/drupal-qa/toolchain` (`daw
+install` offers it). Re-pin it after a CI update with
+`drupal_qa.py sync-ci <URL of a pipeline's composer job>`. PHPStan runs from
+the site, not the toolchain: phpstan-drupal only finds Drupal inside its own
+Composer project.
+
+### Environment
+
+| Variable | Default |
+|----------|---------|
+| `DRUPAL_QA_PHP_CI` | The first PHP at the toolchain's pinned minor version: Homebrew's `php@X.Y`, `phpX.Y` on `$PATH`, then `php` on `$PATH` |
+| `DRUPAL_QA_TOOLCHAIN` | `drupal-qa/toolchain/` next to the script |
+| `DRUPAL_QA_STATE_DIR` | `~/.claude/state/drupal-qa` (session state, kept 7 days, and `metrics.jsonl`) |
+
+### One copy per project
+
+The same script can also be registered as a user-level hook in
+`~/.claude/settings.json`. When the session's project registers its own
+`drupal_qa.py`, the user-level copy steps aside on every event, so nothing
+runs twice.
+
+### Commands
+
+```bash
+python3 .claude/hooks/drupal-qa/drupal_qa.py check <file>...   # every line counts
+python3 .claude/hooks/drupal-qa/drupal_qa.py report [days]     # blocks, findings, skills, timings
+python3 .claude/hooks/drupal-qa/drupal_qa.py sync-ci <job URL> # re-pin the CI toolchain
+```

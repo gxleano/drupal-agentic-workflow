@@ -50,175 +50,137 @@ git_q "$P" reset -q
 expect_exit 0 "allows git status"                    pre-bash-guard.sh "$P" "$(bash_cmd 'git status')"
 expect_exit 2 "still blocks git reset --hard"        pre-bash-guard.sh "$P" "$(bash_cmd 'git reset --hard')"
 
-echo "── post-generation-lint ────────────────────────"
-L="$TMP/lint"
-mkdir -p "$L/web/modules/custom/upstream/src" "$L/web/modules/custom/mine/src" "$L/vendor/bin"
-printf '[submodule "upstream"]\n\tpath = web/modules/custom/upstream\n\turl = https://example.com/upstream.git\n' > "$L/.gitmodules"
-echo '<?php' > "$L/web/modules/custom/upstream/src/A.php"
-echo '<?php' > "$L/web/modules/custom/upstream/phpcs.xml.dist"
-echo '<?php' > "$L/web/modules/custom/mine/src/B.php"
-file_json() { jq -cn --arg f "$1" '{tool_input: {file_path: $f}}'; }
-# Fake phpcs/phpcbf: log their arguments; exit with $FAKE_PHPCS / $FAKE_PHPCBF.
-for t in phpcs phpcbf; do
-  printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\nexit "${FAKE_%s:-0}"\n' \
-    "$t" "$L" "$(echo "$t" | tr '[:lower:]' '[:upper:]')" > "$L/vendor/bin/$t"
-  chmod +x "$L/vendor/bin/$t"
-done
-lint() {
-  : > "$L/calls"
-  out=$(file_json "$1" | CLAUDE_PROJECT_DIR="$L" bash "${2:-$HOOKS}/post-generation-lint.sh" 2>"$L/err") && rc=0 || rc=$?
+# ── Drupal QA gate ───────────────────────────────────────────────────────────
+# A fake site whose phpcs and PHPStan print what the test puts in phpcs.json
+# and phpstan.json. HOME and the state folder are throwaway, so the user's
+# own skills and metrics never leak into the results.
+QA="$HOOKS/drupal-qa/drupal_qa.py"
+Q="$TMP/site"
+M="$Q/web/modules/custom/mine"
+mkdir -p "$Q/web/core/lib" "$M/src" "$Q/vendor/bin" "$TMP/home"
+echo '{"require": {"drupal/core-recommended": "^11"}}' > "$Q/composer.json"
+echo '<?php' > "$Q/web/core/lib/Drupal.php"
+printf 'name: Mine\ntype: module\ncore_version_requirement: ^11\n' > "$M/mine.info.yml"
+echo 'parameters: {}' > "$Q/phpstan.neon"
+printf '#!/usr/bin/env bash\nif [ -f "%s/phpcs.json" ]; then cat "%s/phpcs.json"; else echo "{\\"files\\": {}}"; fi\n' "$Q" "$Q" > "$Q/vendor/bin/phpcs"
+printf '#!/usr/bin/env bash\nif [ -f "%s/phpstan.json" ]; then cat "%s/phpstan.json"; else echo "{\\"files\\": {}, \\"errors\\": []}"; fi\n' "$Q" "$Q" > "$Q/vendor/bin/phpstan"
+chmod +x "$Q/vendor/bin/phpcs" "$Q/vendor/bin/phpstan"
+printf '<?php\n\n/**\n * A.\n */\nfunction mine_a() {}\n' > "$M/src/Tracked.php"
+git_q "$Q" init
+git_q "$Q" add -A
+git_q "$Q" commit -m init
+realpath_of() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+phpcs_finding() {  # phpcs_finding LINE: phpcs reports one error on LINE.
+  printf '{"files": {"x": {"messages": [{"line": %s, "message": "Bad", "source": "Drupal.Test", "fixable": true}]}}}' "$1" > "$Q/phpcs.json"
 }
 
-lint "$L/web/modules/custom/mine/src/B.php"
-[[ "$rc" -eq 0 ]] && grep -q '^phpcbf ' "$L/calls" && grep -q '^phpcs ' "$L/calls" \
-  && ok "fixes and lints project-owned files" || bad "fixes and lints project-owned files (exit $rc)"
-
-lint "$L/web/modules/custom/upstream/src/A.php"
-grep -q '^phpcbf ' "$L/calls" && bad "never auto-fixes a submodule" || ok "never auto-fixes a submodule"
-grep -q -- '--standard=web/modules/custom/upstream/phpcs.xml.dist' "$L/calls" \
-  && ok "lints a submodule with its own ruleset" || bad "lints a submodule with its own ruleset"
-
-FAKE_PHPCS=1 lint "$L/web/modules/custom/mine/src/B.php"
-[[ "$rc" -eq 2 ]] && ok "sends phpcs violations back to Claude" || bad "sends phpcs violations back to Claude (exit $rc)"
-
-FAKE_PHPCBF=1 lint "$L/web/modules/custom/mine/src/B.php"
-[[ "$rc" -eq 0 ]] && jq -e '.hookSpecificOutput.additionalContext | test("Re-read")' <<< "$out" >/dev/null \
-  && ok "an auto-fix that leaves phpcs clean is a note, not an error" \
-  || bad "an auto-fix that leaves phpcs clean is a note, not an error (exit $rc)"
-
-echo 'x;' > "$L/web/modules/custom/mine/b.js"
-lint "$L/web/modules/custom/mine/b.js"
-[[ "$rc" -eq 0 ]] && grep -qF "Skipping eslint: no ESLint config" "$L/err" \
-  && ok "skips ESLint where it has no config" || bad "skips ESLint where it has no config (exit $rc)"
-
-NOLIB="$TMP/nolib"
-mkdir -p "$NOLIB"
-cp "$HOOKS/post-generation-lint.sh" "$HOOKS/post-session-phpstan.sh" "$NOLIB/"
-lint "$L/web/modules/custom/mine/src/B.php" "$NOLIB"
-[[ "$rc" -eq 2 ]] && grep -qF "is missing" "$L/err" \
-  && ok "lint says so when lib/ is missing" || bad "lint says so when lib/ is missing (exit $rc)"
-
-echo "── post-generation-lint: Drupal core's JS tools ─"
-C="$TMP/corejs"
-CB="$C/web/core/node_modules/.bin"
-mkdir -p "$CB" "$C/web/modules/custom/my_mod/js" "$C/web/modules/custom/my_mod/css" "$C/web/modules/custom/own/js"
-echo '{}' > "$C/web/core/package.json"
-for f in .eslintrc.passing.json .stylelintrc.json .prettierrc.json .cspell.json; do echo '{}' > "$C/web/core/$f"; done
-echo 'name: My mod' > "$C/web/modules/custom/my_mod/my_mod.info.yml"
-echo 'name: Own' > "$C/web/modules/custom/own/own.info.yml"
-echo '{"rules": {}}' > "$C/web/modules/custom/own/.eslintrc.json"
-echo 'flowdrop' > "$C/web/modules/custom/my_mod/.cspell-project-words.txt"
-# Fake core tools: log their arguments; cspell also keeps its config.
-for t in eslint stylelint prettier; do
-  printf '#!/usr/bin/env bash\necho "%s $*" >> "%s/calls"\nexit "${FAKE_%s:-0}"\n' \
-    "$t" "$C" "$(echo "$t" | tr '[:lower:]' '[:upper:]')" > "$CB/$t"
-done
-printf '#!/usr/bin/env bash\necho "cspell $*" >> "%s/calls"\ncp "$2" "%s/cspell.json"\nexit "${FAKE_CSPELL:-0}"\n' "$C" "$C" > "$CB/cspell"
-chmod +x "$CB"/*
-echo 'x;' > "$C/web/modules/custom/my_mod/js/a.js"
-echo 'a {}' > "$C/web/modules/custom/my_mod/css/a.css"
-echo 'x;' > "$C/web/modules/custom/own/js/b.js"
-corelint() {
-  : > "$C/calls"
-  out=$(file_json "$1" | CLAUDE_PROJECT_DIR="$C" bash "$HOOKS/post-generation-lint.sh" 2>"$C/err") && rc=0 || rc=$?
+# qa MODE JSON [PROJECT] [SCRIPT]: run the gate; sets rc, out, and $TMP/err.
+qa() {
+  out=$(echo "$2" | HOME="$TMP/home" DRUPAL_QA_STATE_DIR="$TMP/state" CLAUDE_PROJECT_DIR="${3:-$Q}" \
+    DRUPAL_QA_TOOLCHAIN="$TMP/no-toolchain" python3 -I "${4:-$QA}" "$1" 2>"$TMP/err") && rc=0 || rc=$?
 }
+edit_json() { jq -cn --arg f "$1" --arg s "${2:-s1}" '{session_id: $s, tool_input: {file_path: $f}}'; }
 
-if command -v node >/dev/null; then
-  corelint "$C/web/modules/custom/my_mod/js/a.js"
-  grep -q -- '^eslint .*--no-eslintrc -c web/core/.eslintrc.passing.json' "$C/calls" \
-    && grep -q -- '--resolve-plugins-relative-to web/core' "$C/calls" \
-    && ok "lints JS with core's ESLint and CI's passing config" || bad "lints JS with core's ESLint and CI's passing config"
-  grep -q -- '^prettier --write --config web/core/.prettierrc.json' "$C/calls" \
-    && ok "formats with core's Prettier config" || bad "formats with core's Prettier config"
-  jq -e '(.words | index("my") and index("mod")) and (.dictionaries | index("project-words")) and (.flagWords | length > 0)' \
-    "$C/cspell.json" >/dev/null && ok "spell-checks like CI: module name parts, project words, flagged words" \
-    || bad "spell-checks like CI: module name parts, project words, flagged words"
+echo "── drupal-qa: after an edit ────────────────────"
+printf '<?php\n\n/**\n * B.\n */\nfunction mine_b() {}\n' > "$M/src/New.php"
+rm -f "$Q/phpcs.json"
+qa post-edit "$(edit_json "$M/src/New.php")"
+[[ "$rc" -eq 0 ]] && ok "passes a clean file" || bad "passes a clean file (exit $rc: $(cat "$TMP/err"))"
 
-  corelint "$C/web/modules/custom/own/js/b.js"
-  grep -q -- '--no-eslintrc' "$C/calls" && bad "a module's own ESLint config wins" || ok "a module's own ESLint config wins"
+phpcs_finding 2
+qa post-edit "$(edit_json "$M/src/New.php")"
+[[ "$rc" -eq 2 ]] && grep -qF "[phpcs] Bad" "$TMP/err" \
+  && ok "sends phpcs findings back to Claude" || bad "sends phpcs findings back to Claude (exit $rc)"
+rm -f "$Q/phpcs.json"
 
-  corelint "$C/web/modules/custom/my_mod/css/a.css"
-  grep -q -- '^stylelint --config-basedir web/core --config web/core/.stylelintrc.json' "$C/calls" \
-    && ok "lints CSS with core's Stylelint config" || bad "lints CSS with core's Stylelint config"
+printf '<?php\n\n/**\n * C.\n */\nfunction mine_c($x) {\n  eval($x);\n}\n' > "$M/src/Eval.php"
+qa post-edit "$(edit_json "$M/src/Eval.php")"
+[[ "$rc" -eq 2 ]] && grep -qF "eval() is a code-injection risk" "$TMP/err" \
+  && ok "blocks eval() through the best-practice scan" || bad "blocks eval() through the best-practice scan (exit $rc)"
+rm "$M/src/Eval.php"
 
-  FAKE_CSPELL=1 corelint "$C/web/modules/custom/my_mod/js/a.js"
-  [[ "$rc" -eq 2 ]] && grep -qF ".cspell-project-words.txt" "$C/err" \
-    && ok "sends spelling errors back with where to add real words" \
-    || bad "sends spelling errors back with where to add real words (exit $rc)"
-else
-  echo "  (node not found: skipping the core JS tool checks)"
-fi
+printf '<?php\n\n/**\n * A, changed.\n */\nfunction mine_a() {}\n' > "$M/src/Tracked.php"
+phpcs_finding 2
+qa post-edit "$(edit_json "$M/src/Tracked.php")"
+[[ "$rc" -eq 0 ]] && ok "ignores findings on lines that did not change" \
+  || bad "ignores findings on lines that did not change (exit $rc)"
+phpcs_finding 4
+qa post-edit "$(edit_json "$M/src/Tracked.php")"
+[[ "$rc" -eq 2 ]] && ok "reports findings on the changed line" || bad "reports findings on the changed line (exit $rc)"
+rm -f "$Q/phpcs.json"
+git_q "$Q" checkout -- web/modules/custom/mine/src/Tracked.php
 
-mv "$C/web/core/node_modules" "$C/web/core/node_modules.off"
-corelint "$C/web/modules/custom/my_mod/js/a.js"
-[[ "$rc" -eq 0 ]] && grep -qF "daw install" "$C/err" \
-  && ok "says how to install core's JS tools when they are missing" \
-  || bad "says how to install core's JS tools when they are missing (exit $rc)"
+echo "── drupal-qa: one copy per project ─────────────"
+mkdir -p "$TMP/global" "$Q/.claude/hooks/drupal-qa"
+cp "$QA" "$TMP/global/drupal_qa.py"
+cp "$QA" "$Q/.claude/hooks/drupal-qa/drupal_qa.py"
+echo '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 .claude/hooks/drupal-qa/drupal_qa.py stop"}]}]}}' > "$Q/.claude/settings.json"
+phpcs_finding 2
+qa post-edit "$(edit_json "$M/src/New.php")" "$Q" "$TMP/global/drupal_qa.py"
+[[ "$rc" -eq 0 ]] && ok "a user-level copy steps aside when the project has its own" \
+  || bad "a user-level copy steps aside when the project has its own (exit $rc)"
+qa post-edit "$(edit_json "$M/src/New.php")" "$Q" "$Q/.claude/hooks/drupal-qa/drupal_qa.py"
+[[ "$rc" -eq 2 ]] && ok "the project's own copy still checks" || bad "the project's own copy still checks (exit $rc)"
+rm -rf "$Q/.claude" "$Q/phpcs.json"
 
-echo "── post-session-phpstan: reports back once ─────"
-S="$TMP/stan"
-mkdir -p "$S/web/core" "$S/web/modules/custom/mine/src" "$S/vendor/bin"
-echo '<?php' > "$S/web/modules/custom/mine/src/C.php"
-echo 'parameters: {}' > "$S/phpstan.neon"
-git_q "$S" init
-git_q "$S" add -A
-git_q "$S" commit -m init
-echo '<?php // changed' > "$S/web/modules/custom/mine/src/C.php"
+echo "── drupal-qa: when Claude stops ────────────────"
+REAL_NEW="$(realpath_of "$M/src/New.php")"
+qa post-edit "$(edit_json "$M/src/New.php" stop1)"
+printf '{"files": {"%s": {"messages": [{"line": 6, "message": "Undefined thing", "identifier": "test.id"}]}}, "errors": []}' \
+  "$REAL_NEW" > "$Q/phpstan.json"
+qa stop '{"session_id": "stop1", "stop_hook_active": false}'
+[[ "$rc" -eq 2 ]] && grep -qF "[phpstan] Undefined thing" "$TMP/err" \
+  && ok "sends PHPStan errors in edited files back to Claude" \
+  || bad "sends PHPStan errors in edited files back to Claude (exit $rc)"
+qa stop '{"session_id": "stop1", "stop_hook_active": true}'
+[[ "$rc" -eq 0 ]] && ok "does not block the follow-up stop again" || bad "does not block the follow-up stop again (exit $rc)"
+rm -f "$Q/phpstan.json"
+qa stop '{"session_id": "stop1", "stop_hook_active": false}'
+[[ "$rc" -eq 0 ]] && ok "passes once PHPStan is clean" || bad "passes once PHPStan is clean (exit $rc)"
+qa stop '{"session_id": "nothing-edited", "stop_hook_active": false}'
+[[ "$rc" -eq 0 ]] && ok "skips sessions that edited nothing" || bad "skips sessions that edited nothing (exit $rc)"
 
-fake_phpstan() {
-  printf '#!/usr/bin/env bash\necho "%s"\nexit %s\n' "$1" "$2" > "$S/vendor/bin/phpstan"
-  chmod +x "$S/vendor/bin/phpstan"
-}
+echo "── drupal-qa: before git commit ────────────────"
+git_q "$Q" add web/modules/custom/mine/src/New.php
+phpcs_finding 2
+qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git commit -m wip"}}')"
+[[ "$rc" -eq 2 ]] && grep -qF "blocked \`git commit\`" "$TMP/err" \
+  && ok "blocks a commit whose staged files fail" || bad "blocks a commit whose staged files fail (exit $rc)"
+rm -f "$Q/phpcs.json"
+qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git commit -m wip"}}')"
+[[ "$rc" -eq 0 ]] && ok "lets a clean commit through" || bad "lets a clean commit through (exit $rc)"
+qa pre-git "$(jq -cn --arg d "$Q" '{cwd: $d, tool_input: {command: "git status"}}')"
+[[ "$rc" -eq 0 ]] && ok "ignores other git commands" || bad "ignores other git commands (exit $rc)"
 
-fake_phpstan "[OK] No errors" 0
-expect_exit 0 "passes when PHPStan is clean"         post-session-phpstan.sh "$S" '{"stop_hook_active": false}'
-fake_phpstan "Invalid configuration: Unexpected item 'parameters › drupal'." 1
-expect_exit 2 "sends a broken config back to Claude"  post-session-phpstan.sh "$S" '{"stop_hook_active": false}'
-out=$(echo '{"stop_hook_active": false}' | CLAUDE_PROJECT_DIR="$S" bash "$HOOKS/post-session-phpstan.sh" 2>&1 >/dev/null || true)
-grep -qF "configuration is broken" <<< "$out" && ok "names it a config problem, not a code error" \
-                                              || bad "names it a config problem, not a code error"
-fake_phpstan "Line 3: Undefined variable" 1
-expect_exit 2 "sends code errors back to Claude"      post-session-phpstan.sh "$S" '{"stop_hook_active": false}'
-expect_exit 0 "only reports on the follow-up stop"    post-session-phpstan.sh "$S" '{"stop_hook_active": true}'
+echo "── drupal-qa: skills before Drupal code ────────"
+mkdir -p "$TMP/home/.claude/skills/drupal-expert"
+echo '# Drupal' > "$TMP/home/.claude/skills/drupal-expert/SKILL.md"
+pre_edit_json() { jq -cn --arg f "$M/src/New.php" '{session_id: "skills1", tool_input: {file_path: $f, content: "<?php"}}'; }
+qa pre-edit "$(pre_edit_json)"
+[[ "$rc" -eq 2 ]] && grep -qF "drupal-expert" "$TMP/err" \
+  && ok "asks for an installed skill before the first edit" || bad "asks for an installed skill before the first edit (exit $rc)"
+qa pre-edit "$(pre_edit_json)"
+[[ "$rc" -eq 0 ]] && ok "lets the second attempt through" || bad "lets the second attempt through (exit $rc)"
+rm -rf "$TMP/home/.claude/skills"
 
-fake_phpstan '$*' 1
-echo '<?php' > "$S/web/modules/custom/mine/src/New.php"
-out=$(echo '{"stop_hook_active": false}' | CLAUDE_PROJECT_DIR="$S" bash "$HOOKS/post-session-phpstan.sh" 2>&1 >/dev/null || true)
-grep -qF "web/modules/custom/mine/src/New.php" <<< "$out" && ok "analyses new, untracked files" || bad "analyses new, untracked files"
-rm "$S/web/modules/custom/mine/src/New.php"
+echo "── drupal-qa: drupal.org CI projects ───────────"
+X="$TMP/contrib"
+mkdir -p "$X/src"
+printf 'name: Contrib\ntype: module\ncore_version_requirement: ^11\n' > "$X/contrib.info.yml"
+printf "include:\n  - project: \$_GITLAB_TEMPLATES_REPO\n    file:\n      - '/includes/include.drupalci.main.yml'\n" > "$X/.gitlab-ci.yml"
+printf '<?php\n\n/**\n * D.\n */\nfunction contrib_d() {}\n' > "$X/src/D.php"
+git_q "$X" init
+qa post-edit "$(edit_json "$X/src/D.php" ci1)" "$X"
+[[ "$rc" -eq 0 ]] && jq -e '.hookSpecificOutput.additionalContext | test("NOT RUN") and test("toolchain not installed")' <<< "$out" >/dev/null \
+  && ok "reports a missing CI toolchain as not run, never as passed" \
+  || bad "reports a missing CI toolchain as not run, never as passed (exit $rc)"
+out=$(edit_json "$X/src/D.php" ci2 | HOME="$TMP/home" DRUPAL_QA_STATE_DIR="$TMP/state" CLAUDE_PROJECT_DIR="$X" \
+  DRUPAL_QA_PHP_CI=/nonexistent/php python3 -I "$QA" post-edit 2>/dev/null) || true
+jq -e '.hookSpecificOutput.additionalContext | test("DRUPAL_QA_PHP_CI is not an executable")' <<< "$out" >/dev/null \
+  && ok "says when DRUPAL_QA_PHP_CI points nowhere" || bad "says when DRUPAL_QA_PHP_CI points nowhere"
 
-# Session scope: only files the lint hook saw in this session are analysed.
-SID="test-session-$$"
-EDITS="${TMPDIR:-/tmp}/claude-daw-edits-$SID"
-rm -f "$EDITS"
-echo '<?php // changed again' > "$S/web/modules/custom/mine/src/C.php"
-rc=0; jq -cn --arg s "$SID" '{session_id: $s, stop_hook_active: false}' \
-  | CLAUDE_PROJECT_DIR="$S" bash "$HOOKS/post-session-phpstan.sh" >/dev/null 2>&1 || rc=$?
-[[ "$rc" -eq 0 ]] && ok "skips files Claude did not edit in the session" || bad "skips files Claude did not edit in the session (exit $rc)"
-jq -cn --arg f "$S/web/modules/custom/mine/src/C.php" --arg s "$SID" '{session_id: $s, tool_input: {file_path: $f}}' \
-  | CLAUDE_PROJECT_DIR="$S" bash "$HOOKS/post-generation-lint.sh" >/dev/null 2>&1 || true
-out=$(jq -cn --arg s "$SID" '{session_id: $s, stop_hook_active: false}' \
-  | CLAUDE_PROJECT_DIR="$S" bash "$HOOKS/post-session-phpstan.sh" 2>&1 >/dev/null || true)
-grep -qF "web/modules/custom/mine/src/C.php" <<< "$out" && ok "analyses a file Claude edited in the session" \
-  || bad "analyses a file Claude edited in the session"
-rm -f "$EDITS"
-
-fake_phpstan '$*' 1
-mkdir -p "$S/web/modules/custom/up/src"
-echo '<?php' > "$S/web/modules/custom/up/src/D.php"
-git_q "$S/web/modules/custom/up" init
-git_q "$S/web/modules/custom/up" add -A
-git_q "$S/web/modules/custom/up" commit -m init
-printf '[submodule "up"]\n\tpath = web/modules/custom/up\n\turl = https://example.com/up.git\n' > "$S/.gitmodules"
-echo '<?php // changed' > "$S/web/modules/custom/up/src/D.php"
-out=$(echo '{"stop_hook_active": false}' | CLAUDE_PROJECT_DIR="$S" bash "$HOOKS/post-session-phpstan.sh" 2>&1 >/dev/null || true)
-grep -qF "web/modules/custom/up/src/D.php" <<< "$out" && ok "analyses files changed inside a submodule" \
-                                                      || bad "analyses files changed inside a submodule"
-
-rc=0; echo '{"stop_hook_active": false}' | CLAUDE_PROJECT_DIR="$S" bash "$NOLIB/post-session-phpstan.sh" >/dev/null 2>&1 || rc=$?
-[[ "$rc" -eq 2 ]] && ok "PHPStan says so when lib/ is missing" || bad "PHPStan says so when lib/ is missing (exit $rc)"
-rc=0; echo '{"stop_hook_active": true}' | CLAUDE_PROJECT_DIR="$S" bash "$NOLIB/post-session-phpstan.sh" >/dev/null 2>&1 || rc=$?
-[[ "$rc" -eq 0 ]] && ok "…but only reports it on the follow-up stop" || bad "…but only reports it on the follow-up stop (exit $rc)"
+rc=0; HOME="$TMP/home" python3 -I "$QA" sync-ci 12345 >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] && ok "sync-ci wants a full job URL" || bad "sync-ci wants a full job URL (exit $rc)"
 
 echo ""
 echo "hooks: $PASS passed, $FAIL failed"

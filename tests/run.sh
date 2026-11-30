@@ -5,8 +5,10 @@
 # installs them all):
 #   1. shellcheck   — static analysis of every shell script
 #   2. bash -n      — syntax check of every shell script
-#   3. node --test  — unit tests for the .mjs generators
-#   4. smoke.sh     — end-to-end setup.sh install + idempotency
+#   3. py_compile   — syntax check of the Drupal QA gate
+#   4. node --test  — unit tests for the .mjs generators
+#   5. smoke.sh     — end-to-end setup.sh install + idempotency
+#   6. hooks.sh     — each hook fed the JSON Claude Code sends
 #
 set -uo pipefail
 
@@ -39,6 +41,17 @@ if command -v shellcheck &>/dev/null; then
   shellcheck -x --severity=warning "${SH_FILES[@]}" && echo "  shellcheck clean (warning+)" || fail "shellcheck"
 else
   echo "  (shellcheck not installed — skipped)"
+fi
+
+stage "py_compile (Drupal QA gate)"
+if command -v python3 &>/dev/null; then
+  # Compile into a throwaway folder so no __pycache__ lands in the repo.
+  PYC="$(mktemp -d)"
+  PYTHONPYCACHEPREFIX="$PYC" python3 -m py_compile .claude/hooks/drupal-qa/drupal_qa.py \
+    && echo "  ok drupal_qa.py" || fail "py_compile drupal_qa.py"
+  rm -rf "$PYC"
+else
+  fail "python3 not found (the Drupal QA gate needs it)"
 fi
 
 stage "node --test"
