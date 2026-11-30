@@ -9,7 +9,9 @@ repository), runs the checks drupal.org CI runs plus a best-practice scan:
              YAML, Twig), phpcs, ESLint, Stylelint and the best-practice
              scan. Blocks (exit 2) so Claude fixes the findings at once.
   stop       Stop. PHPStan and cspell over every file edited in the session
-             that still has uncommitted changes. Blocks once per stop.
+             that still has uncommitted changes; with DRUPAL_QA_TESTS=1, then
+             the Unit and Kernel tests of the extensions those files belong
+             to. Blocks once per stop.
   pre-git    PreToolUse (Bash). On `git commit` / `git push`, everything
              above over the files being committed or pushed. Blocks the
              command while anything fails. Also notes when every Bash
@@ -40,6 +42,12 @@ Environment:
                        this script.
   DRUPAL_QA_STATE_DIR  Session state and metrics. Default:
                        ~/.claude/state/drupal-qa.
+  DRUPAL_QA_TESTS      1 to run tests when Claude stops. Off by default.
+  DRUPAL_QA_TEST_CMD   Test runner, with {tests} for a tests folder relative
+                       to the project root. Default: core's PHPUnit config.
+  DRUPAL_QA_TESTS_TIMEOUT  Seconds for all test runs of one stop (300).
+The three test settings are also read from the `env` block of the project's
+.claude/settings.local.json and .claude/settings.json.
 """
 
 import hashlib
@@ -1105,6 +1113,98 @@ def check_cspell(project, files, changed_map, rep):
                 rep.err(rel(project, host), m.group(2), "cspell", m.group(4))
 
 
+def setting(name):
+    """An environment value, else the project's settings `env` block, else None.
+
+    Read from .claude/settings.local.json and .claude/settings.json too, so
+    a project can turn a feature on for the hook without relying on how the
+    agent passes its environment to hooks.
+    """
+    if os.environ.get(name) is not None:
+        return os.environ[name]
+    pdir = os.environ.get("CLAUDE_PROJECT_DIR")
+    if not pdir:
+        return None
+    for fname in ("settings.local.json", "settings.json"):
+        try:
+            with open(os.path.join(pdir, ".claude", fname)) as fh:
+                env = json.load(fh).get("env") or {}
+            if name in env:
+                return str(env[name])
+        except (OSError, ValueError, AttributeError):
+            pass
+    return None
+
+
+def extension_root(path, stop):
+    """The nearest folder at or above path's folder with a *.info.yml file."""
+    for d in ancestors(os.path.dirname(path), stop):
+        try:
+            if any(n.endswith(".info.yml") for n in os.listdir(d)):
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def check_tests(project, files, rep, budget):
+    """Unit and Kernel tests of every extension that has edited files.
+
+    Opt-in: DRUPAL_QA_TESTS=1. DRUPAL_QA_TEST_CMD replaces the runner, a
+    shell command run from the project root where {tests} becomes one tests
+    folder, relative to that root (for example `ddev worktree-test 123
+    {tests}`). Without it, core's PHPUnit config runs through the project's
+    runner (DDEV when it is up). One run per folder, all within budget
+    seconds. Returns the seconds left.
+    """
+    dirs = []
+    for f in files:
+        ext = extension_root(f, project.root)
+        for kind in ("Unit", "Kernel"):
+            d = os.path.join(ext, "tests", "src", kind) if ext else None
+            if d and os.path.isdir(d) and d not in dirs:
+                dirs.append(d)
+    if not dirs:
+        return budget
+    template = setting("DRUPAL_QA_TEST_CMD")
+    phpunit = None
+    if not template:
+        phpunit = project.php_tool("phpunit")
+        core_cfg = os.path.join(project.core_dir() or "", "phpunit.xml.dist")
+        if not project.site_root or not phpunit or not os.path.isfile(core_cfg):
+            rep.skip("phpunit", "needs a Drupal site with vendor/bin/phpunit and core/phpunit.xml.dist, "
+                     "or DRUPAL_QA_TEST_CMD")
+            return budget
+    for d in dirs:
+        relpath = os.path.relpath(d, project.root)
+        if budget <= 5:
+            rep.skip("phpunit %s" % relpath, "time budget used up (DRUPAL_QA_TESTS_TIMEOUT)")
+            continue
+        started = time.time()
+        if template:
+            cmd = template.replace("{tests}", shlex.quote(relpath))
+            rc, out, err = run(["/bin/sh", "-c", cmd], cwd=project.root, timeout=int(budget))
+            label = "phpunit (%s)" % template.split("{tests}")[0].strip()
+        else:
+            argv = phpunit + ["-c", project.tpath(os.path.join(project.core_dir(), "phpunit.xml.dist")),
+                              project.tpath(d)]
+            rc, out, err = project.exec(argv, timeout=int(budget))
+            label = "phpunit (core config)"
+        budget -= time.time() - started
+        text = (out + "\n" + err).strip()
+        if rc == 124:
+            rep.skip("phpunit %s" % relpath, "timed out (DRUPAL_QA_TESTS_TIMEOUT)")
+        elif rc == 127:
+            rep.skip("phpunit %s" % relpath, "runner not found: " + err.strip()[:200])
+        elif rc != 0 and "No tests executed" not in text:
+            rep.ran.append(label)
+            tail = "\n    ".join(text.splitlines()[-30:])
+            rep.err(relpath, 1, "phpunit", "tests fail (exit %d):\n    %s" % (rc, tail))
+        else:
+            rep.ran.append(label)
+    return budget
+
+
 CSPELL_CI_WORDS = [
     "lando", "ddev", "endapply", "nightwatchjs", "testgroup", "testgroups", "backlinks", "mdhash",
     "uploaders", "vocabs", "curlopt", "returntransfer", "curle", "customrequest", "failonerror",
@@ -1506,17 +1606,24 @@ def _stop_checks(data):
             if fh.read() == digest.hexdigest():
                 EVENT.update(cached=True)
                 return 0, "", ""  # Nothing changed since the last clean run.
+    tests_on = (setting("DRUPAL_QA_TESTS") or "").lower() in ("1", "true", "yes")
+    try:
+        budget = float(setting("DRUPAL_QA_TESTS_TIMEOUT") or 300)
+    except ValueError:
+        budget = 300.0
     for project, group, changed_map in projects.values():
         if group:
             check_phpstan(project, group, changed_map, rep, {f: "HEAD" for f in group})
             check_cspell(project, group, changed_map, rep)
+            if tests_on and not rep.errors:
+                budget = check_tests(project, group, rep, budget)
     EVENT.update(rep.summary(), files=sum(len(g) for _, g, _ in projects.values()))
     if not rep.errors and not rep.notrun:
         with open(cache, "w") as fh:
             fh.write(digest.hexdigest())
     rep.notrun = notes_once(sid, rep.notrun)
     if rep.errors and not data.get("stop_hook_active"):
-        return 2, rep.text("Drupal QA (PHPStan, cspell) found problems in files you edited "
+        return 2, rep.text("Drupal QA (PHPStan, cspell, tests) found problems in files you edited "
                            "this session. Fix them before finishing."), ""
     if rep.errors or rep.notrun:
         return 0, "", rep.text("Drupal QA after this turn:")

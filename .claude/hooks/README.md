@@ -75,6 +75,12 @@ Claude is told to say so.
   blocks once; on the follow-up stop (`stop_hook_active`) it only reports, so
   pre-existing errors cannot trap Claude in a loop. Only files Claude edited in
   this session are checked.
+- **Tests, when Claude stops (opt-in):** with `DRUPAL_QA_TESTS=1`, the
+  `tests/src/Unit` and `tests/src/Kernel` folders of every module, theme or
+  profile Claude edited, one PHPUnit run per folder, within
+  `DRUPAL_QA_TESTS_TIMEOUT` seconds (300) for the whole stop. They only run
+  when PHPStan and cspell are clean. A test that already failed before the
+  change still blocks once; the follow-up stop only reports.
 - **Before `git commit` / `git push`:** all of the above over the staged or
   pushed files.
 
@@ -113,6 +119,25 @@ Composer project.
 | `DRUPAL_QA_PHP_CI` | The first PHP at the toolchain's pinned minor version: Homebrew's `php@X.Y`, `phpX.Y` on `$PATH`, then `php` on `$PATH` |
 | `DRUPAL_QA_TOOLCHAIN` | `drupal-qa/toolchain/` next to the script |
 | `DRUPAL_QA_STATE_DIR` | `~/.claude/state/drupal-qa` (session state, kept 7 days, and `metrics.jsonl`) |
+
+| `DRUPAL_QA_TESTS` | Off. `1` runs the tests above when Claude stops |
+| `DRUPAL_QA_TEST_CMD` | `vendor/bin/phpunit -c <docroot>/core/phpunit.xml.dist <folder>` through the project's runner. A shell command run from the project root replaces it; `{tests}` becomes the folder, relative to that root |
+| `DRUPAL_QA_TESTS_TIMEOUT` | `300` seconds for all test runs of one stop |
+
+The three test settings are read from the environment, then from the `env`
+block of the project's `.claude/settings.local.json` and
+`.claude/settings.json`. Kernel tests need `SIMPLETEST_DB` (core's
+`phpunit.xml.dist` leaves it empty). A project whose tests need a wrapper sets
+the command, for example:
+
+```json
+{
+  "env": {
+    "DRUPAL_QA_TESTS": "1",
+    "DRUPAL_QA_TEST_CMD": "ddev worktree-test 3585886 {tests}"
+  }
+}
+```
 
 ### One copy per project
 

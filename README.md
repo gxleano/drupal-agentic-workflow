@@ -7,7 +7,8 @@ project:
   commands and committed secrets, and the **Drupal QA gate**: syntax, phpcs,
   ESLint, Stylelint and a best-practice scan on every edited file; PHPStan and
   cspell when Claude finishes a turn; all of it again before `git commit` and
-  `git push`. Only the lines Claude changed count, so existing debt never
+  `git push`; optionally the module's Unit and Kernel tests when Claude
+  stops. Only the lines Claude changed count, so existing debt never
   blocks unrelated work. The gate checks and blocks; it does not reformat
   (no phpcbf, no Prettier). See `.claude/hooks/README.md`.
 - **The checks drupal.org's CI runs, working out of the box:** Coder and

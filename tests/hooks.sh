@@ -178,6 +178,39 @@ qa post-bash "$(bash_json t4)"
 rm -f "$Q/phpcs.json" "$M/src/Bash.php" "$M"/gen/G*.php
 rmdir "$M/gen"
 
+echo "── drupal-qa: tests when Claude stops ──────────"
+mkdir -p "$M/tests/src/Unit" "$M/tests/src/Kernel" "$Q/.claude"
+printf '#!/bin/sh\necho "$1" >> "%s/test-calls"\nexit "$(cat "%s/test-rc" 2>/dev/null || echo 0)"\n' "$Q" "$Q" > "$Q/fake-tests.sh"
+tests_settings() {  # tests_settings ENABLED [TIMEOUT]
+  jq -n --arg on "$1" --arg t "${2:-300}" --arg cmd "sh $Q/fake-tests.sh {tests}" \
+    '{env: {DRUPAL_QA_TESTS: $on, DRUPAL_QA_TEST_CMD: $cmd, DRUPAL_QA_TESTS_TIMEOUT: $t}}' > "$Q/.claude/settings.json"
+}
+stop_run() {  # stop_run SESSION: record New.php as edited, then stop.
+  qa post-edit "$(edit_json "$M/src/New.php" "$1")"
+  : > "$Q/test-calls"
+  qa stop "$(jq -cn --arg s "$1" '{session_id: $s, stop_hook_active: false}')"
+}
+tests_settings 1
+echo 1 > "$Q/test-rc"
+stop_run tests1
+[[ "$rc" -eq 2 ]] && grep -qF "[phpunit] tests fail" "$TMP/err" \
+  && ok "sends failing module tests back to Claude" || bad "sends failing module tests back to Claude (exit $rc)"
+grep -qxF "web/modules/custom/mine/tests/src/Unit" "$Q/test-calls" && grep -qxF "web/modules/custom/mine/tests/src/Kernel" "$Q/test-calls" \
+  && ok "runs the module's Unit and Kernel folders through DRUPAL_QA_TEST_CMD" \
+  || bad "runs the module's Unit and Kernel folders through DRUPAL_QA_TEST_CMD"
+echo 0 > "$Q/test-rc"
+stop_run tests2
+[[ "$rc" -eq 0 ]] && [[ -s "$Q/test-calls" ]] && ok "passes when the tests pass" || bad "passes when the tests pass (exit $rc)"
+tests_settings 0
+stop_run tests3
+[[ ! -s "$Q/test-calls" ]] && ok "runs no tests unless DRUPAL_QA_TESTS is on" || bad "runs no tests unless DRUPAL_QA_TESTS is on"
+tests_settings 1 3
+stop_run tests4
+[[ "$rc" -eq 0 ]] && [[ ! -s "$Q/test-calls" ]] && jq -e '.systemMessage | test("time budget used up")' <<< "$out" >/dev/null \
+  && ok "reports tests it had no time for as not run" || bad "reports tests it had no time for as not run (exit $rc)"
+rm -rf "$Q/.claude" "$M/tests"
+rm -f "$Q/fake-tests.sh" "$Q/test-calls" "$Q/test-rc"
+
 echo "── drupal-qa: skills before Drupal code ────────"
 mkdir -p "$TMP/home/.claude/skills/drupal-expert"
 echo '# Drupal' > "$TMP/home/.claude/skills/drupal-expert/SKILL.md"
