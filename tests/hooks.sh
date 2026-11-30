@@ -114,11 +114,18 @@ echo "── drupal-qa: one copy per project ───────────�
 mkdir -p "$TMP/global" "$Q/.claude/hooks/drupal-qa"
 cp "$QA" "$TMP/global/drupal_qa.py"
 cp "$QA" "$Q/.claude/hooks/drupal-qa/drupal_qa.py"
-echo '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 .claude/hooks/drupal-qa/drupal_qa.py stop"}]}]}}' > "$Q/.claude/settings.json"
+echo '{"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/drupal-qa/drupal_qa.py post-edit"}]}]}}' > "$Q/.claude/settings.json"
 phpcs_finding 2
 qa post-edit "$(edit_json "$M/src/New.php")" "$Q" "$TMP/global/drupal_qa.py"
-[[ "$rc" -eq 0 ]] && ok "a user-level copy steps aside when the project has its own" \
-  || bad "a user-level copy steps aside when the project has its own (exit $rc)"
+[[ "$rc" -eq 0 ]] && ok "a user-level copy steps aside for an event the project runs" \
+  || bad "a user-level copy steps aside for an event the project runs (exit $rc)"
+mkdir -p "$TMP/home/.claude/skills/drupal-expert"
+echo '# Drupal' > "$TMP/home/.claude/skills/drupal-expert/SKILL.md"
+qa pre-edit "$(jq -cn --arg f "$M/src/New.php" '{session_id: "defer1", tool_input: {file_path: $f, content: "<?php"}}')" \
+  "$Q" "$TMP/global/drupal_qa.py"
+[[ "$rc" -eq 2 ]] && ok "…but still runs the events the project leaves to it (skill prompts)" \
+  || bad "…but still runs the events the project leaves to it (skill prompts) (exit $rc)"
+rm -rf "$TMP/home/.claude/skills"
 qa post-edit "$(edit_json "$M/src/New.php")" "$Q" "$Q/.claude/hooks/drupal-qa/drupal_qa.py"
 [[ "$rc" -eq 2 ]] && ok "the project's own copy still checks" || bad "the project's own copy still checks (exit $rc)"
 rm -rf "$Q/.claude" "$Q/phpcs.json"
@@ -283,6 +290,35 @@ qa pre-edit "$(pre_edit_json)"
   && ok "asks for an installed skill before the first edit" || bad "asks for an installed skill before the first edit (exit $rc)"
 qa pre-edit "$(pre_edit_json)"
 [[ "$rc" -eq 0 ]] && ok "lets the second attempt through" || bad "lets the second attempt through (exit $rc)"
+qa pre-edit "$(pre_edit_json)"
+qa stop '{"session_id": "skills1", "stop_hook_active": false}'
+jq -e '.systemMessage | test("not loaded this session: drupal-expert")' <<< "$out" >/dev/null \
+  && ok "reports a skill that was never loaded at the end of the turn" \
+  || bad "reports a skill that was never loaded at the end of the turn"
+n=$(grep -c '"skipped": \["drupal-expert"\]' "$TMP/state/metrics.jsonl" || true)
+[[ "$n" -eq 1 ]] && ok "counts it once in the metrics, however many edits went through" \
+  || bad "counts it once in the metrics, however many edits went through ($n)"
+skills2() { jq -cn --arg f "$M/src/New.php" '{session_id: "skills2", agent_type: "Explore", tool_input: {file_path: $f, content: "<?php"}}'; }
+qa pre-edit "$(skills2)"
+qa pre-edit "$(skills2)"
+qa skill-used '{"session_id": "skills2", "tool_input": {"skill": "drupal-expert"}}'
+qa stop '{"session_id": "skills2", "stop_hook_active": false}'
+grep -qF "not loaded this session" <<< "$out" \
+  && bad "does not report a skill loaded later in the session ($out)" || ok "does not report a skill loaded later in the session"
+grep -q '"agent_type": "Explore"' "$TMP/state/metrics.jsonl" \
+  && ok "records when a prompt came from a subagent" || bad "records when a prompt came from a subagent"
+rm -rf "$TMP/home/.claude/skills"
+# Only the render-pipeline skill installed: the prompt depends on it alone.
+mkdir -p "$TMP/home/.claude/skills/drupal-render-pipeline"
+echo '# Render' > "$TMP/home/.claude/skills/drupal-render-pipeline/SKILL.md"
+rp() { jq -cn --arg f "$M/src/Form.php" --arg c "$1" --arg s "$2" '{session_id: $s, tool_input: {file_path: $f, content: $c}}'; }
+qa pre-edit "$(rp "\$form['name'] = ['#type' => 'textfield', '#markup' => 'x'];" rp1)"
+[[ "$rc" -eq 0 ]] && ok "does not ask for render-pipeline on plain form elements" \
+  || bad "does not ask for render-pipeline on plain form elements (exit $rc)"
+qa pre-edit "$(rp "\$build['#cache']['tags'] = ['node_list'];" rp2)"
+[[ "$rc" -eq 2 ]] && grep -qF "drupal-render-pipeline" "$TMP/err" \
+  && ok "asks for render-pipeline when the code sets cache metadata" \
+  || bad "asks for render-pipeline when the code sets cache metadata (exit $rc)"
 rm -rf "$TMP/home/.claude/skills"
 
 echo "── drupal-qa: drupal.org CI projects ───────────"

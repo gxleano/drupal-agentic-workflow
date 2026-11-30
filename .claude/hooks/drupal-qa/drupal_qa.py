@@ -1417,8 +1417,11 @@ def skills_for(path, content):
     if (ext in YAML_EXT and ("/config/" in p or base.endswith((".schema.yml", ".settings.yml")))) \
             or re.search(r"ConfigFormBase|configFactory|->config\(|ConfigEntityBase", content):
         wanted.append("drupal-configuration")
-    if ext in PHP_EXT and (re.search(r"/src/(Controller|Element|Plugin/Block|Plugin/Field/FieldFormatter)/", p)
-                           or re.search(r"['\"]#(cache|theme|markup|type|lazy_builder)['\"]", content)):
+    # Cache metadata and deferred rendering, not render arrays in general:
+    # '#type' and '#markup' appear in every form and would ask on each one.
+    if ext in PHP_EXT and (re.search(r"/src/(Plugin/Block|Plugin/Field/FieldFormatter)/", p)
+                           or re.search(r"['\"]#(cache|lazy_builder|create_placeholder)['\"]"
+                                        r"|CacheableMetadata|addCacheableDependency|BubbleableMetadata", content)):
         wanted.append("drupal-render-pipeline")
     if ext in TWIG_EXT | JS_EXT | CSS_EXT:
         wanted.append("drupal-frontend-expert")
@@ -1494,9 +1497,10 @@ def cmd_pre_edit(data):
     asked = _read_set(sid, "skills-asked")
     new = [s for s in missing if s not in asked]
     if not new:
-        # Asked before and still not loaded: let the edit through, report it.
+        # Asked before and still not loaded: let the edit through. Whether it
+        # was really skipped is settled at the end of the turn (take_skipped_skills),
+        # since the skill may still be loaded later.
         _add_to_set(sid, "skills-skipped", ["%s (%s)" % (s, os.path.basename(path)) for s in missing])
-        EVENT.update(skipped=missing)
         return 0
     _add_to_set(sid, "skills-asked", new)
     EVENT.update(asked=new)
@@ -1509,13 +1513,19 @@ def cmd_pre_edit(data):
 
 
 def take_skipped_skills(sid):
-    """Skipped skills not reported yet; marks them as reported."""
-    skipped = _read_set(sid, "skills-skipped")
+    """Skills still not loaded after being asked for, not reported yet.
+
+    Returns (entries for the user, skill names). Each skill counts once per
+    session, and not at all once the session loads it.
+    """
+    loaded = _read_set(sid, "skills")
+    skipped = {e for e in _read_set(sid, "skills-skipped") if e.split(" (")[0] not in loaded}
     reported = _read_set(sid, "skills-reported")
     new = sorted(skipped - reported)
     if new:
         _add_to_set(sid, "skills-reported", new)
-    return new
+    names = sorted({e.split(" (")[0] for e in new} - {e.split(" (")[0] for e in reported})
+    return new, names
 
 
 # ---------------------------------------------------------------------------
@@ -1534,10 +1544,12 @@ def _project_hooks():
         return ""
 
 
-def defer_to_project_copy():
-    """True when this is not the project's copy and the project has its own.
+def defer_to_project_copy(mode):
+    """True when this is not the project's copy and the project runs mode itself.
 
-    The path is compared as invoked, without resolving symlinks, so a
+    Decided per event: a project may register only some of the events (the
+    skill prompts are left to the user-level hook), and the others still run
+    here. The path is compared as invoked, without resolving symlinks, so a
     user-level hook that links to the project's copy still counts as the
     user-level one.
     """
@@ -1548,7 +1560,7 @@ def defer_to_project_copy():
     for d in {os.path.abspath(pdir), os.path.realpath(pdir)}:
         if me.startswith(d + os.sep):
             return False
-    return "drupal_qa.py" in _project_hooks()
+    return re.search(r"drupal_qa\.py\\*\"?\s+%s\b" % re.escape(mode), _project_hooks()) is not None
 
 
 def project_has_own_lint_hook(path):
@@ -1618,7 +1630,9 @@ def cmd_stop(data):
     """Batch checks, plus a note to the user about skills that were skipped."""
     sid = data.get("session_id")
     rc, feedback, message = _stop_checks(data)
-    skipped = take_skipped_skills(sid)
+    skipped, names = take_skipped_skills(sid)
+    if names:
+        EVENT.update(skipped=names)
     if skipped:
         note = ("Drupal skills recommended before editing but not loaded this session: "
                 + "; ".join(skipped))
@@ -2023,6 +2037,13 @@ def cmd_report(days):
         out.append("Skills loaded: %s" % (", ".join("%s %d" % kv for kv in sorted(loaded.items())) or "-"))
         out.append("Skills skipped after asking: %s" % (
             ", ".join("%s %d" % kv for kv in sorted(skipped.items())) or "-"))
+    agents = {}
+    for e in events:
+        if e.get("agent_type") and (e.get("asked") or e.get("skipped")):
+            agents[e["agent_type"]] = agents.get(e["agent_type"], 0) + 1
+    if agents:
+        out.append("Skill prompts inside subagents, by agent type: " + ", ".join(
+            "%s %d" % kv for kv in sorted(agents.items())))
     profiles = {}
     for e in events:
         if e.get("profile"):
@@ -2126,7 +2147,7 @@ def main():
                          "|git-pre-commit|install-git-hook [repo]"
                          "|check <files>|report [days]|sync-ci <job>\n")
         return 0
-    if defer_to_project_copy():
+    if defer_to_project_copy(mode):
         return 0  # The project's own copy of this gate handles the event.
     start = time.time()
     try:
@@ -2137,6 +2158,8 @@ def main():
         EVENT.update(crashed="%s: %s" % (type(e).__name__, e))
         rc = 2 if mode == "pre-git" else 0
     if EVENT:
+        if data.get("agent_type"):
+            EVENT["agent_type"] = str(data["agent_type"])[:60]  # Set inside a subagent.
         log_event(mode, rc, time.time() - start)
     return rc
 

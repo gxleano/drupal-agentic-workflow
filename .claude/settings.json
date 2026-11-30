@@ -15,16 +15,6 @@
             "timeout": 600
           }
         ]
-      },
-      {
-        "matcher": "Write|Edit|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/drupal-qa/drupal_qa.py pre-edit",
-            "timeout": 30
-          }
-        ]
       }
     ],
     "PostToolUse": [
@@ -45,16 +35,6 @@
             "type": "command",
             "command": "python3 -I \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/drupal-qa/drupal_qa.py post-edit",
             "timeout": 180
-          }
-        ]
-      },
-      {
-        "matcher": "Skill",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/drupal-qa/drupal_qa.py skill-used",
-            "timeout": 15
           }
         ]
       }

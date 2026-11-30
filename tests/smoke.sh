@@ -51,10 +51,13 @@ for h in post-generation-lint.sh post-session-phpstan.sh lib/php-tools.sh; do
   absent "$PROJ/.claude/hooks/$h"                       "former bash hook $h not installed"
 done
 exists "$PROJ/.claude/settings.json"                    "settings.json installed"
-for mode in pre-edit post-edit post-bash skill-used stop pre-git; do
+for mode in post-edit post-bash stop pre-git; do
   jq -e --arg m "$mode" '[.. | objects | .command? // empty | select(endswith("drupal_qa.py " + $m))] | length == 1' \
     "$PROJ/.claude/settings.json" >/dev/null && ok "settings.json registers drupal_qa.py $mode" \
                                              || bad "settings.json registers drupal_qa.py $mode"
+done
+for mode in pre-edit skill-used; do
+  hasnot "$PROJ/.claude/settings.json" "drupal_qa.py $mode" "skill prompts ($mode) are left to the user-level hook"
 done
 has "$PROJ/.gitignore" ".claude/hooks/drupal-qa/toolchain/vendor/" ".gitignore ignores the CI toolchain's vendor/"
 absent "$PROJ/.claude/skills"                           "no skills installed"
@@ -172,13 +175,16 @@ cat > "$OLD/.claude/settings.json" <<'JSON'
   "PostToolUse": [{"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/post-generation-lint.sh"}]}],
   "Stop": [{"hooks": [
     {"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/post-session-phpstan.sh"},
-    {"type": "command", "command": "node keep-me.cjs"}]}]
+    {"type": "command", "command": "node keep-me.cjs"}]}],
+  "PreToolUse": [{"matcher": "Write|Edit|MultiEdit", "hooks": [
+    {"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/drupal-qa/drupal_qa.py pre-edit"}]}]
 }}
 JSON
 out=$("$DAW" update "$OLD" 2>&1 >/dev/null || true)
 S="$OLD/.claude/settings.json"
 hasnot "$S" "post-generation-lint.sh"                    "former lint hook unregistered"
 hasnot "$S" "post-session-phpstan.sh"                    "former PHPStan hook unregistered"
+hasnot "$S" "drupal_qa.py pre-edit"                      "former skill prompt hook unregistered"
 has    "$S" "node keep-me.cjs"                           "the project's own hook next to it is kept"
 has    "$S" "drupal_qa.py stop"                          "the Drupal QA gate is registered instead"
 exists "$OLD/.claude/hooks/post-generation-lint.sh"      "former hook file is not deleted (may hold local changes)"

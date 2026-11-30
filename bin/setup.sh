@@ -238,8 +238,9 @@ install_file() {
 # so it is merged instead of skipped: each hook command of SOURCE that DEST
 # lacks is added under the same event. The project's own entries are never
 # changed, not even with --force: overwriting would drop its own hooks. The
-# one exception is the workflow's former bash lint and PHPStan hooks, which
-# the Drupal QA gate replaces: their entries are removed.
+# exceptions are hooks the workflow itself used to register: the former bash
+# lint and PHPStan hooks, which the Drupal QA gate replaces, and the gate's
+# skill prompts (pre-edit, skill-used), which are left to a user-level hook.
 # ---------------------------------------------------------------------------
 LEGACY_HOOKS=(post-generation-lint.sh post-session-phpstan.sh)
 
@@ -253,7 +254,7 @@ merge_settings() {
   fi
 
   if ! merged=$(jq -s '
-      def legacy: test("post-generation-lint\\.sh|post-session-phpstan\\.sh");
+      def legacy: test("post-generation-lint\\.sh|post-session-phpstan\\.sh|drupal-qa/drupal_qa\\.py (pre-edit|skill-used)$");
       (.[0] | if .hooks then .hooks |= (
           with_entries(.value |= (
             map(.hooks |= map(select((.command // "") | legacy | not)))

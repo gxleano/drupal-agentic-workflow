@@ -8,10 +8,16 @@ model may skip; rules that must never be broken belong here.
 |------|-------|---------|--------|
 | Pre-Bash Guard | PreToolUse | Bash | Blocks destructive commands and secrets reaching git |
 | Drupal QA `pre-git` | PreToolUse | Bash | Runs every check below on the files of a `git commit` / `git push`; blocks while anything fails |
-| Drupal QA `pre-edit` | PreToolUse | Write\|Edit\|MultiEdit | Asks once for the Drupal skills that cover the file, when they are installed |
+| Drupal QA `pre-edit` (user-level only) | PreToolUse | Write\|Edit\|MultiEdit | Asks once for the Drupal skills that cover the file, when they are installed |
 | Drupal QA `post-edit` | PostToolUse | Write\|Edit\|MultiEdit | Syntax, phpcs, ESLint, Stylelint and a best-practice scan on the edited file |
 | Drupal QA `post-bash` | PostToolUse | Bash | The same checks on files a Bash command changed (sed, heredocs, scripts) |
-| Drupal QA `skill-used` | PostToolUse | Skill | Remembers which skills the session loaded |
+| Drupal QA `skill-used` (user-level only) | PostToolUse | Skill | Remembers which skills the session loaded |
+
+The two skill events are not installed into projects: they depend on the
+skills a person has installed, which is guidance, not a check. Register them
+in `~/.claude/settings.json` to use them. A skill still not loaded at the end
+of the turn is reported once; `report` counts it once per session, and lists
+prompts that came from subagents by agent type.
 | Drupal QA `stop` | Stop | — | PHPStan and cspell on every file edited in the session |
 
 Exit code 2 sends the hook's stderr back to Claude. Any other non-zero exit is
@@ -164,9 +170,10 @@ the next 10 minutes, so nothing runs twice. Skip the hook once with
 ### One copy per project
 
 The same script can also be registered as a user-level hook in
-`~/.claude/settings.json`. When the session's project registers its own
-`drupal_qa.py`, the user-level copy steps aside on every event, so nothing
-runs twice.
+`~/.claude/settings.json`. For each event the session's project registers
+with its own `drupal_qa.py`, the user-level copy steps aside, so nothing runs
+twice; events the project leaves out (the skill prompts) still run from the
+user-level copy.
 
 ### Commands
 
