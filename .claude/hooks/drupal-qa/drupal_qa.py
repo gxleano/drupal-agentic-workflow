@@ -302,6 +302,30 @@ class Project:
         self.ddev_down = bool(site_root) and not self.ddev and os.path.isfile(
             os.path.join(site_root, ".ddev", "config.yaml"))
 
+    def wait_synced(self, host_path, timeout=20):
+        """Wait until the container sees the host's content of host_path.
+
+        DDEV with Mutagen copies host edits into the container with a delay,
+        so a check run right after a write can find an old file or none.
+        True once the container has the same SHA-1, False after timeout.
+        """
+        if not self.ddev:
+            return True
+        try:
+            with open(host_path, "rb") as fh:
+                want = hashlib.sha1(fh.read()).hexdigest()
+        except OSError:
+            return True
+        deadline = time.time() + timeout
+        while True:
+            _, out, _ = run(["ddev", "exec", "sha1sum %s 2>/dev/null || true" % shlex.quote(self.tpath(host_path))],
+                            cwd=self.site_root, timeout=30)
+            if out.split()[:1] == [want]:
+                return True
+            if time.time() > deadline:
+                return False
+            time.sleep(0.5)
+
     def ddev_hint(self):
         """Why a host run may fail when the site's DDEV project is not up."""
         if not self.ddev_down:
@@ -633,12 +657,18 @@ def check_php_syntax(project, path, rep):
     else:
         rep.skip("php -l", "no PHP binary")
         return
-    rep.ran.append("php -l")
-    if rc != 0:
-        msg = (out + err).strip().splitlines()
-        m = re.search(r"on line (\d+)", out + err)
+    text = out + "\n" + err
+    if rc == 0:
+        rep.ran.append("php -l")
+    elif "Parse error" in text or "Fatal error" in text:
+        # Only a parse failure is a syntax error; "Could not open input file"
+        # or a runner failure says nothing about the code.
+        rep.ran.append("php -l")
+        m = re.search(r"on line (\d+)", text)
         rep.err(rel(project, path), m.group(1) if m else 1, "php -l",
-                next((l for l in msg if "error" in l.lower()), "syntax error"))
+                next((l.strip() for l in text.splitlines() if "error" in l.lower()), "syntax error"))
+    else:
+        rep.skip("php -l", "could not run: " + failure_text(text) + project.ddev_hint())
 
 
 def check_yaml_syntax(project, path, rep):
@@ -890,6 +920,11 @@ def check_scan(project, path, changed, rep):
 
 def check_file(project, path, changed, rep):
     ext = ext_of(path)
+    if not project.wait_synced(path):
+        rep.skip("checks in DDEV", "%s: the container did not get the edit within 20s "
+                 "(DDEV file sync); the commit gate checks it again" % rel(project, path))
+        check_scan(project, path, changed, rep)
+        return
     if ext in PHP_EXT:
         check_php_syntax(project, path, rep)
         check_phpcs(project, path, changed, rep)

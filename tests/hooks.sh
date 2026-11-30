@@ -110,6 +110,31 @@ qa post-edit "$(edit_json "$M/src/Tracked.php")"
 rm -f "$Q/phpcs.json"
 git_q "$Q" checkout -- web/modules/custom/mine/src/Tracked.php
 
+echo "── drupal-qa: php -l only reports parse errors ─"
+if command -v php >/dev/null; then
+  syntax() {  # syntax FILE: "errors|notrun" from check_php_syntax on FILE.
+    python3 -I - "$QA" "$M/src/New.php" "$1" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("qa", sys.argv[1])
+qa = importlib.util.module_from_spec(spec); spec.loader.exec_module(qa)
+rep = qa.Report()
+qa.check_php_syntax(qa.detect(sys.argv[2]), sys.argv[3], rep)
+print("%d|%s|%s" % (len(rep.errors), " ".join(rep.errors), " ".join(rep.notrun)))
+PY
+  }
+  r=$(syntax "$M/src/Missing.php")
+  [[ "$r" == 0\|* ]] && grep -qF "Could not open input file" <<< "$r" \
+    && ok "a file php -l cannot open is not run, not a syntax error" \
+    || bad "a file php -l cannot open is not run, not a syntax error ($r)"
+  printf '<?php\n$a = ;\n' > "$M/src/Broken.php"
+  r=$(syntax "$M/src/Broken.php")
+  [[ "$r" == 1\|* ]] && grep -qF "Broken.php:2 [php -l]" <<< "$r" \
+    && ok "a parse error is reported on its line" || bad "a parse error is reported on its line ($r)"
+  rm -f "$M/src/Broken.php"
+else
+  echo "  (php not found: skipping the php -l checks)"
+fi
+
 echo "── drupal-qa: one copy per project ─────────────"
 mkdir -p "$TMP/global" "$Q/.claude/hooks/drupal-qa"
 cp "$QA" "$TMP/global/drupal_qa.py"
