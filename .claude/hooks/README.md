@@ -116,7 +116,7 @@ From the project, in this order: `ddev exec` when the site's DDEV project is
 running, the `DRUPAL_QA_EXEC` container when it is set and answers, then
 `vendor/bin`, `$PATH` and the global Composer bin directory.
 
-**Other container stacks** (docker compose, Lagoon images, Lando) set
+**Other container stacks** (docker compose, Lando) set
 `DRUPAL_QA_EXEC` to a command prefix that runs a shell command in the PHP
 container, from the project root, and `DRUPAL_QA_CONTAINER_ROOT` to the
 project root inside it. Set both in the `env` block of

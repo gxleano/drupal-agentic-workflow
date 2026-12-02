@@ -1070,7 +1070,12 @@ def _phpstan_analyse(project, tool, wrapper, tpaths):
 def _messages_by_file(data, tpath_to_host):
     """{host file: [message dicts]} from PHPStan's JSON."""
     result = {}
-    for tpath, fdata in data.get("files", {}).items():
+    files = data.get("files") or {}
+    # PHP encodes an empty array as [], so a run without file errors sends
+    # "files": [] instead of {}.
+    if not isinstance(files, dict):
+        files = {}
+    for tpath, fdata in files.items():
         host = tpath_to_host.get(tpath) or next(
             (h for t, h in tpath_to_host.items() if tpath.endswith(t)), None)
         if host:

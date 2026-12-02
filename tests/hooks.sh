@@ -16,6 +16,9 @@ bad() { echo "  ✗ $1" >&2; FAIL=$((FAIL + 1)); }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# A session's own container settings must not reach the fake site.
+unset DRUPAL_QA_EXEC DRUPAL_QA_CONTAINER_ROOT
+
 git_q() { git -C "$1" -c user.email=t@example.com -c user.name=t "${@:2}" >/dev/null 2>&1; }
 
 # expect_exit WANT LABEL HOOK PROJECT JSON
@@ -169,6 +172,14 @@ qa stop '{"session_id": "stop1", "stop_hook_active": true}'
 rm -f "$Q/phpstan.json"
 qa stop '{"session_id": "stop1", "stop_hook_active": false}'
 [[ "$rc" -eq 0 ]] && ok "passes once PHPStan is clean" || bad "passes once PHPStan is clean (exit $rc)"
+# Real PHPStan prints "files": [] when no file has errors.
+echo '{"totals": {"errors": 0, "file_errors": 0}, "files": [], "errors": []}' > "$Q/phpstan.json"
+printf '<?php\n\n/**\n * E.\n */\nfunction mine_e() {}\n' > "$M/src/Empty.php"
+qa post-edit "$(edit_json "$M/src/Empty.php" stop2)"
+qa stop '{"session_id": "stop2", "stop_hook_active": false}'
+[[ "$rc" -eq 0 ]] && ! grep -q "crashed" "$TMP/err" && ! grep -q "crashed" <<< "$out" \
+  && ok "reads PHPStan's empty \"files\": [] as clean" || bad "reads PHPStan's empty \"files\": [] as clean (exit $rc)"
+rm -f "$Q/phpstan.json" "$M/src/Empty.php"
 qa stop '{"session_id": "nothing-edited", "stop_hook_active": false}'
 [[ "$rc" -eq 0 ]] && ok "skips sessions that edited nothing" || bad "skips sessions that edited nothing (exit $rc)"
 
