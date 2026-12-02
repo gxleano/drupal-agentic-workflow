@@ -113,7 +113,27 @@ Warns (Claude has to justify the code to the user): `Markup::create($var)`,
 ### Tools
 
 From the project, in this order: `ddev exec` when the site's DDEV project is
-running, then `vendor/bin`, `$PATH` and the global Composer bin directory.
+running, the `DRUPAL_QA_EXEC` container when it is set and answers, then
+`vendor/bin`, `$PATH` and the global Composer bin directory.
+
+**Other container stacks** (docker compose, Lagoon images, Lando) set
+`DRUPAL_QA_EXEC` to a command prefix that runs a shell command in the PHP
+container, from the project root, and `DRUPAL_QA_CONTAINER_ROOT` to the
+project root inside it. Set both in the `env` block of
+`.claude/settings.local.json`:
+
+```json
+{
+  "env": {
+    "DRUPAL_QA_EXEC": "docker compose exec -T cli",
+    "DRUPAL_QA_CONTAINER_ROOT": "/app"
+  }
+}
+```
+
+The gate checks once per run that the prefix answers. When it does not (the
+stack is down), the tools run on the host and a check that fails there says
+so.
 
 **drupal.org contrib projects** (a `.gitlab-ci.yml` that includes
 `include.drupalci.main.yml`) are checked the way drupal.org's GitLab CI checks
@@ -133,6 +153,8 @@ Composer project.
 | `DRUPAL_QA_PHP_CI` | The first PHP at the toolchain's pinned minor version: Homebrew's `php@X.Y`, `phpX.Y` on `$PATH`, then `php` on `$PATH` |
 | `DRUPAL_QA_TOOLCHAIN` | `drupal-qa/toolchain/` next to the script |
 | `DRUPAL_QA_STATE_DIR` | `~/.claude/state/drupal-qa` (session state, kept 7 days, and `metrics.jsonl`) |
+| `DRUPAL_QA_EXEC` | Unset. A command prefix that runs a shell command in the site's container (see Tools) |
+| `DRUPAL_QA_CONTAINER_ROOT` | `/app`. The project root inside the `DRUPAL_QA_EXEC` container |
 
 | `DRUPAL_QA_TESTS` | Off. `1` runs the tests above when Claude stops |
 | `DRUPAL_QA_TEST_CMD` | `vendor/bin/phpunit -c <docroot>/core/phpunit.xml.dist <folder>` through the project's runner. A shell command run from the project root replaces it; `{tests}` becomes the folder, relative to that root |

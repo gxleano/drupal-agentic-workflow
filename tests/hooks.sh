@@ -197,7 +197,27 @@ jq -e '.systemMessage | test("RuntimeException thrown") and (test("analyse \\[-c
 jq -e '.systemMessage | test("DDEV project is not running")' <<< "$out" >/dev/null \
   && ok "says when the site's DDEV project is down" || bad "says when the site's DDEV project is down"
 rm -rf "$Q/.ddev"
-rm -f "$Q/phpstan.json"
+
+echo "── drupal-qa: a container runner other than DDEV ─"
+# The fake runner logs what it was asked and runs it on the host, with the
+# container root set to the site itself so paths map one to one.
+printf '#!/usr/bin/env bash\necho "$*" >> "%s/exec.log"\nexec "$@"\n' "$TMP" > "$TMP/fake-exec"
+chmod +x "$TMP/fake-exec"
+DRUPAL_QA_CONTAINER_ROOT="$(realpath_of "$Q")"
+export DRUPAL_QA_EXEC="$TMP/fake-exec" DRUPAL_QA_CONTAINER_ROOT
+phpcs_finding 2
+qa post-edit "$(edit_json "$M/src/New.php" exec1)"
+[[ "$rc" -eq 2 ]] && grep -qF "[phpcs] Bad" "$TMP/err" && grep -q "vendor/bin/phpcs" "$TMP/exec.log" \
+  && ok "runs the tools through DRUPAL_QA_EXEC" || bad "runs the tools through DRUPAL_QA_EXEC (exit $rc)"
+rm -f "$Q/phpcs.json"
+export DRUPAL_QA_EXEC="false"
+qa post-edit "$(edit_json "$M/src/New.php" exec2)"
+qa stop '{"session_id": "exec2", "stop_hook_active": false}'
+jq -e '.systemMessage | test("DRUPAL_QA_EXEC did not answer")' <<< "$out" >/dev/null \
+  && ok "says when the DRUPAL_QA_EXEC container does not answer" \
+  || bad "says when the DRUPAL_QA_EXEC container does not answer"
+unset DRUPAL_QA_EXEC DRUPAL_QA_CONTAINER_ROOT
+rm -f "$Q/phpstan.json" "$TMP/exec.log"
 out=$(HOME="$TMP/home" DRUPAL_QA_STATE_DIR="$TMP/state" python3 -I "$QA" report 1 2>&1)
 grep -qE "Checks that could not run, by tool \(runs\):.*phpstan [0-9]" <<< "$out" \
   && ok "report counts checks that could not run, by tool" || bad "report counts checks that could not run, by tool"

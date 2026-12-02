@@ -24,7 +24,8 @@ so pre-existing debt never blocks unrelated work, but every line Claude
 touches has to be clean. Syntax errors always count.
 
 Tools come from the project's own toolchain: `ddev exec` when the site's
-DDEV project is running, then vendor/bin, $PATH and the global Composer bin.
+DDEV project is running, the DRUPAL_QA_EXEC container when it is set and
+answers, then vendor/bin, $PATH and the global Composer bin.
 The project's phpcs.xml(.dist), phpstan.neon(.dist), .eslintrc.json,
 .stylelintrc.json and cspell config win over the Drupal defaults. A check
 that cannot run is reported as "not run", never as passed.
@@ -40,14 +41,20 @@ Environment:
                        is pinned to (toolchain/composer.json config.platform).
   DRUPAL_QA_TOOLCHAIN  The CI toolchain folder. Default: toolchain/ next to
                        this script.
+  DRUPAL_QA_EXEC       Command prefix that runs a shell command in the site's
+                       PHP container, for stacks other than DDEV, for example
+                       `docker compose exec -T cli`. Run from the project
+                       root; the gate appends `sh -c '<command>'`.
+  DRUPAL_QA_CONTAINER_ROOT  The project root inside that container (/app).
   DRUPAL_QA_STATE_DIR  Session state and metrics. Default:
                        ~/.claude/state/drupal-qa.
   DRUPAL_QA_TESTS      1 to run tests when Claude stops. Off by default.
   DRUPAL_QA_TEST_CMD   Test runner, with {tests} for a tests folder relative
                        to the project root. Default: core's PHPUnit config.
   DRUPAL_QA_TESTS_TIMEOUT  Seconds for all test runs of one stop (300).
-The three test settings are also read from the `env` block of the project's
-.claude/settings.local.json and .claude/settings.json.
+The three test settings and the two container settings are also read from
+the `env` block of the project's .claude/settings.local.json and
+.claude/settings.json.
 """
 
 import hashlib
@@ -292,6 +299,7 @@ class Project:
     """A Drupal codebase plus the way to run its tools."""
 
     _ddev_cache = {}
+    _exec_cache = {}
 
     def __init__(self, tech, site_root=None, docroot=None, ext_root=None):
         self.tech = tech
@@ -301,6 +309,14 @@ class Project:
         self.ddev = bool(site_root) and self._ddev_running(site_root)
         self.ddev_down = bool(site_root) and not self.ddev and os.path.isfile(
             os.path.join(site_root, ".ddev", "config.yaml"))
+        # Another container runner (docker compose, Lando, ...) when DDEV is
+        # not in use: the tools run where the site's PHP and paths are.
+        self.exec_prefix, self.exec_down = (None, "")
+        if site_root and not self.ddev:
+            self.exec_prefix, self.exec_down = self._exec_runner(site_root)
+        self.container = self.ddev or bool(self.exec_prefix)
+        self.container_root = CONTAINER_ROOT if self.ddev else (
+            (setting("DRUPAL_QA_CONTAINER_ROOT") or "/app").rstrip("/") or "/")
 
     def wait_synced(self, host_path, timeout=20):
         """Wait until the container sees the host's content of host_path.
@@ -327,11 +343,40 @@ class Project:
             time.sleep(0.5)
 
     def ddev_hint(self):
-        """Why a host run may fail when the site's DDEV project is not up."""
+        """Why a host run may fail when the site's container is not up."""
+        if self.exec_down:
+            return (" (DRUPAL_QA_EXEC did not answer (%s), so this ran on the host, where "
+                    "container-only paths and symlinks do not resolve: start the stack)" % self.exec_down)
         if not self.ddev_down:
             return ""
         return (" (the site's DDEV project is not running, so this ran on the host, where "
                 "container-only paths and symlinks do not resolve: ddev start)")
+
+    @classmethod
+    def _exec_runner(cls, site_root):
+        """(prefix, "") when DRUPAL_QA_EXEC answers, (None, why) when it does not."""
+        value = setting("DRUPAL_QA_EXEC")
+        if not value:
+            return None, ""
+        key = (site_root, value)
+        if key not in cls._exec_cache:
+            try:
+                prefix = shlex.split(value)
+            except ValueError as e:
+                cls._exec_cache[key] = (None, "not a valid command: %s" % e)
+                return cls._exec_cache[key]
+            rc, out, err = run(prefix + ["sh", "-c", "true"], cwd=site_root, timeout=60)
+            cls._exec_cache[key] = (prefix, "") if rc == 0 else (
+                None, failure_text(err + "\n" + out, 200) or "exit %d" % rc)
+        return cls._exec_cache[key]
+
+    def container_argv(self, command, workdir=None):
+        """argv that runs a shell command in the site's container."""
+        if self.ddev:
+            return ["ddev", "exec"] + (["-d", workdir] if workdir else []) + [command]
+        if workdir:
+            command = "cd %s && %s" % (shlex.quote(workdir), command)
+        return self.exec_prefix + ["sh", "-c", command]
 
     @property
     def root(self):
@@ -360,8 +405,8 @@ class Project:
 
     def tpath(self, host_path):
         """Path of a host file as the tool runner sees it."""
-        if self.ddev:
-            return CONTAINER_ROOT + "/" + os.path.relpath(host_path, self.site_root)
+        if self.container:
+            return self.container_root + "/" + os.path.relpath(host_path, self.site_root)
         return host_path
 
     def core_dir(self):
@@ -371,9 +416,9 @@ class Project:
 
     def exec(self, argv, timeout=300, cwd=None):
         """Run a command with the project's runner, from cwd (default: root)."""
-        if self.ddev:
-            workdir = self.tpath(cwd) if cwd else CONTAINER_ROOT
-            return run(["ddev", "exec", "-d", workdir, shlex.join(argv)],
+        if self.container:
+            workdir = self.tpath(cwd) if cwd else self.container_root
+            return run(self.container_argv(shlex.join(argv), workdir),
                        cwd=self.site_root, timeout=timeout)
         return run(argv, cwd=cwd or self.root, timeout=timeout)
 
@@ -383,9 +428,9 @@ class Project:
         A stable file keeps its name across runs (and is not removed), so
         tools that cache by config path, such as PHPStan, can reuse the cache.
         """
-        if self.ddev:
+        if self.container:
             path = "/tmp/claude-qa-%s" % name if stable else "/tmp/claude-qa-%s-%s" % (os.getpid(), name)
-            run(["ddev", "exec", "cat > " + shlex.quote(path)], cwd=self.site_root,
+            run(self.container_argv("cat > " + shlex.quote(path)), cwd=self.site_root,
                 timeout=60, stdin=content)
             return path
         if stable:
@@ -399,8 +444,8 @@ class Project:
         return path
 
     def remove_temp(self, path):
-        if self.ddev:
-            run(["ddev", "exec", "rm -f " + shlex.quote(path)], cwd=self.site_root, timeout=60)
+        if self.container:
+            run(self.container_argv("rm -f " + shlex.quote(path)), cwd=self.site_root, timeout=60)
         else:
             try:
                 os.unlink(path)
@@ -411,13 +456,13 @@ class Project:
 
     def php_tool(self, name):
         """Command prefix for a Composer binary, or None."""
-        key = (self.root, self.ddev, "php", name)
+        key = (self.root, self.container, "php", name)
         if key not in Project._tool_cache:
             Project._tool_cache[key] = self._php_tool(name)
         return Project._tool_cache[key]
 
     def _php_tool(self, name):
-        if self.ddev:
+        if self.container:
             rc, _, _ = self.exec(["test", "-x", "vendor/bin/" + name], timeout=60)
             return ["vendor/bin/" + name] if rc == 0 else None
         for base in filter(None, [self.site_root, self.ext_root]):
@@ -440,7 +485,7 @@ class Project:
         return None
 
     def node_tool(self, name):
-        key = (self.root, self.ddev, "node", name)
+        key = (self.root, self.container, "node", name)
         if key not in Project._tool_cache:
             Project._tool_cache[key] = self._node_tool(name)
         return Project._tool_cache[key]
@@ -450,7 +495,7 @@ class Project:
         if not core:
             return None
         p = os.path.join(core, "node_modules", ".bin", name)
-        if self.ddev:
+        if self.container:
             rc, _, _ = self.exec(["test", "-x", self.tpath(p)], timeout=60)
             return [self.tpath(p)] if rc == 0 else None
         return [p] if os.access(p, os.X_OK) and shutil.which("node") else None
@@ -650,7 +695,7 @@ def rel(project, path):
 # ---------------------------------------------------------------------------
 
 def check_php_syntax(project, path, rep):
-    if project.ddev:
+    if project.container:
         rc, out, err = project.exec(["php", "-l", project.tpath(path)], timeout=60)
     elif shutil.which("php"):
         rc, out, err = run(["php", "-l", path], timeout=60)
@@ -676,7 +721,7 @@ def check_yaml_syntax(project, path, rep):
     if not autoload:
         rep.skip("YAML syntax", "no vendor/autoload.php with symfony/yaml")
         return
-    if not project.ddev and not shutil.which("php"):
+    if not project.container and not shutil.which("php"):
         rep.skip("YAML syntax", "no PHP binary")
         return
     # PARSE_CUSTOM_TAGS like Drupal's own parser (services use !tagged_iterator).
@@ -1043,7 +1088,7 @@ def _stage_base_copies(project, files, bases, key):
     """
     staged, members = {}, []
     sid = hashlib.sha1(CURRENT_SID.encode()).hexdigest()[:8]
-    if project.ddev:
+    if project.container:
         tmp = "/tmp/claude-qa-base-%s-%s" % (key, sid)
     else:
         tmp = os.path.join(tempfile.gettempdir(), "claude-qa-base-%s-%s" % (key, sid))
@@ -1061,7 +1106,7 @@ def _stage_base_copies(project, files, bases, key):
         members.append((relpath, content.encode()))
     if not members:
         return staged
-    if project.ddev:
+    if project.container:
         # A tar stream on stdin: file contents never hit the command line.
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -1070,7 +1115,7 @@ def _stage_base_copies(project, files, bases, key):
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
         q = shlex.quote(tmp)
-        subprocess.run(["ddev", "exec", "rm -rf %s && mkdir -p %s && tar -x -C %s" % (q, q, q)],
+        subprocess.run(project.container_argv("rm -rf %s && mkdir -p %s && tar -x -C %s" % (q, q, q)),
                        cwd=project.site_root, input=buf.getvalue(), capture_output=True, timeout=120)
     else:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1109,7 +1154,7 @@ def check_phpstan(project, files, changed_map, rep, bases=None):
         # in tmpDir and reuses it when the config and files are unchanged.
         key = hashlib.sha1(("%s|%s" % (project.root, cfg)).encode()).hexdigest()[:12]
         if "tmpDir" not in text:
-            cache_dir = ("/tmp" if project.ddev else tempfile.gettempdir()) + "/claude-qa-phpstan-cache-" + key
+            cache_dir = ("/tmp" if project.container else tempfile.gettempdir()) + "/claude-qa-phpstan-cache-" + key
             text = text.replace("parameters:\n", "parameters:\n  tmpDir: %s\n" % cache_dir, 1) \
                 if "parameters:\n" in text else text + "parameters:\n  tmpDir: %s\n" % cache_dir
         wrapper = project.write_temp("phpstan-%s.neon" % key, text, stable=True)
