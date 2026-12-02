@@ -43,11 +43,23 @@ hasnot "$PROJ/AGENTS.md" "Critical Code Rules"         "no old rules block"
 n=$(wc -l < "$PROJ/AGENTS.md" | tr -d ' ')
 [[ "$n" -le 150 ]] && ok "AGENTS.md template is short ($n lines)" || bad "AGENTS.md template too long ($n lines)"
 
-for h in pre-bash-guard.sh post-generation-lint.sh post-session-phpstan.sh; do
-  [[ -x "$PROJ/.claude/hooks/$h" ]] && ok "hook $h executable" || bad "hook $h executable"
+[[ -x "$PROJ/.claude/hooks/pre-bash-guard.sh" ]] && ok "bash guard executable" || bad "bash guard executable"
+for f in drupal_qa.py ci/cspell.json ci/phpcs.xml.dist toolchain/composer.json toolchain/composer.lock; do
+  exists "$PROJ/.claude/hooks/drupal-qa/$f"             "Drupal QA gate: $f installed"
 done
-exists "$PROJ/.claude/hooks/lib/php-tools.sh"           "hook library installed (hooks source it)"
+for h in post-generation-lint.sh post-session-phpstan.sh lib/php-tools.sh; do
+  absent "$PROJ/.claude/hooks/$h"                       "former bash hook $h not installed"
+done
 exists "$PROJ/.claude/settings.json"                    "settings.json installed"
+for mode in post-edit post-bash stop pre-git; do
+  jq -e --arg m "$mode" '[.. | objects | .command? // empty | select(endswith("drupal_qa.py " + $m))] | length == 1' \
+    "$PROJ/.claude/settings.json" >/dev/null && ok "settings.json registers drupal_qa.py $mode" \
+                                             || bad "settings.json registers drupal_qa.py $mode"
+done
+for mode in pre-edit skill-used; do
+  hasnot "$PROJ/.claude/settings.json" "drupal_qa.py $mode" "skill prompts ($mode) are left to the user-level hook"
+done
+has "$PROJ/.gitignore" ".claude/hooks/drupal-qa/toolchain/vendor/" ".gitignore ignores the CI toolchain's vendor/"
 absent "$PROJ/.claude/skills"                           "no skills installed"
 [[ -x "$PROJ/.claude/tools/site-api.sh" ]] && ok "site-api.sh installed" || bad "site-api.sh installed"
 exists "$PROJ/.claude/tools/site-api.php"               "site-api.php installed"
@@ -56,6 +68,16 @@ for f in conventions.md project-map.md stack.json glossary.md external-systems.m
   absent "$PROJ/.claude/$f"                             "no generated $f"
 done
 has "$PROJ/.gitignore" ".claude/site-api.json"          ".gitignore ignores site-api.json"
+
+echo "── contrib module ──────────────────────────────"
+MODULE="$TMP/my_module"
+new_project "$MODULE" '{ "name": "drupal/my_module", "type": "drupal-module", "require": { "php": ">=8.3" } }'
+"$DAW" install "$MODULE" --skip-tools >/dev/null 2>&1 && ok "module without drupal/core is accepted" \
+                                                    || bad "module without drupal/core is accepted"
+NOTDRUPAL="$TMP/not-drupal"
+new_project "$NOTDRUPAL" '{ "name": "acme/lib", "type": "library" }'
+"$DAW" install "$NOTDRUPAL" --skip-tools >/dev/null 2>&1 && bad "non-Drupal project still rejected" \
+                                                       || ok "non-Drupal project still rejected"
 
 echo "── phpstan.neon ────────────────────────────────"
 has    "$PROJ/phpstan.neon" "web/modules/custom"        "scans the custom modules"
@@ -123,7 +145,7 @@ S="$MERGE/.claude/settings.json"
 jq -e '[.. | objects | .command? // empty] | index("node other.cjs")' "$S" >/dev/null \
   && ok "keeps the project's own hooks" || bad "keeps the project's own hooks"
 jq -e '.permissions.allow == ["Bash(ls:*)"]' "$S" >/dev/null && ok "keeps the project's permissions" || bad "keeps the project's permissions"
-for h in pre-bash-guard.sh post-generation-lint.sh post-session-phpstan.sh; do
+for h in pre-bash-guard.sh "drupal_qa.py post-edit" "drupal_qa.py stop"; do
   grep -qF "$h" "$S" && ok "adds $h to an existing settings.json" || bad "adds $h to an existing settings.json"
 done
 before=$(cat "$S")
@@ -132,6 +154,42 @@ before=$(cat "$S")
 "$DAW" update "$MERGE" --force >/dev/null
 jq -e '[.. | objects | .command? // empty] | index("node other.cjs")' "$S" >/dev/null \
   && ok "--force still keeps the project's own hooks" || bad "--force still keeps the project's own hooks"
+
+echo "── git pre-commit hook ─────────────────────────"
+GITP="$TMP/git-project"
+new_project "$GITP" '{ "require": { "drupal/core-recommended": "^11" } }'
+git -C "$GITP" init -q
+"$DAW" install "$GITP" --skip-tools >/dev/null 2>&1
+[[ -x "$GITP/.git/hooks/pre-commit" ]] && grep -qF "drupal_qa.py\" git-pre-commit" "$GITP/.git/hooks/pre-commit" \
+  && ok "installs git's pre-commit hook in a git repository" || bad "installs git's pre-commit hook in a git repository"
+absent "$PROJ/.git"                                     "a folder that is not a git repository gets no .git"
+
+echo "── project set up with the former bash hooks ───"
+OLD="$TMP/old-hooks"
+new_project "$OLD" '{ "require": { "drupal/core-recommended": "^11" } }'
+mkdir -p "$OLD/.claude/hooks/lib"
+echo '# old' > "$OLD/.claude/hooks/post-generation-lint.sh"
+echo '# old' > "$OLD/.claude/hooks/lib/php-tools.sh"
+cat > "$OLD/.claude/settings.json" <<'JSON'
+{"hooks": {
+  "PostToolUse": [{"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/post-generation-lint.sh"}]}],
+  "Stop": [{"hooks": [
+    {"type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/post-session-phpstan.sh"},
+    {"type": "command", "command": "node keep-me.cjs"}]}],
+  "PreToolUse": [{"matcher": "Write|Edit|MultiEdit", "hooks": [
+    {"type": "command", "command": "python3 -I \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/drupal-qa/drupal_qa.py pre-edit"}]}]
+}}
+JSON
+out=$("$DAW" update "$OLD" 2>&1 >/dev/null || true)
+S="$OLD/.claude/settings.json"
+hasnot "$S" "post-generation-lint.sh"                    "former lint hook unregistered"
+hasnot "$S" "post-session-phpstan.sh"                    "former PHPStan hook unregistered"
+hasnot "$S" "drupal_qa.py pre-edit"                      "former skill prompt hook unregistered"
+has    "$S" "node keep-me.cjs"                           "the project's own hook next to it is kept"
+has    "$S" "drupal_qa.py stop"                          "the Drupal QA gate is registered instead"
+exists "$OLD/.claude/hooks/post-generation-lint.sh"      "former hook file is not deleted (may hold local changes)"
+grep -qF "post-generation-lint.sh is no longer used" <<< "$out" && ok "says the former hook file can go" \
+                                                          || bad "says the former hook file can go"
 
 echo ""
 echo "smoke: $PASS passed, $FAIL failed"

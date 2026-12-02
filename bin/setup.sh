@@ -11,10 +11,12 @@
 #   --help        Show this help message
 #
 # Phases:
-#   0. Validate target is a Drupal project (composer.json with drupal/core)
+#   0. Validate target is a Drupal project (composer.json with drupal/core,
+#      or a module with "type": "drupal-module")
 #   1. Check and install code quality tools (phpcs, phpstan); write a
 #      phpstan.neon that actually loads phpstan-drupal
-#   2. Copy .claude/ (hooks + lib, settings, site-api tool)
+#   2. Copy .claude/ (bash guard, Drupal QA gate, settings, site-api tool);
+#      offer the drupal.org CI toolchain to contrib projects
 #   3. Write a short AGENTS.md template and a CLAUDE.md that imports it
 #      (only when missing — never touches existing instruction files)
 #   4. Add generated files to .gitignore
@@ -100,9 +102,9 @@ Options:
   --help        Show this help message
 
 Phases:
-  0. Validate target is a Drupal project (composer.json with drupal/core)
+  0. Validate target is a Drupal project (drupal/core or a drupal-module)
   1. Check and install code quality tools; write a working phpstan.neon
-  2. Copy .claude/ (hooks + lib, settings, site-api tool)
+  2. Copy .claude/ (bash guard, Drupal QA gate, settings, site-api tool)
   3. Write AGENTS.md template + CLAUDE.md import (only when missing)
   4. Add generated files to .gitignore
   5. Print summary and next steps
@@ -234,9 +236,14 @@ install_file() {
 #
 # A project's settings.json often holds other hooks or permissions already,
 # so it is merged instead of skipped: each hook command of SOURCE that DEST
-# lacks is added under the same event. Nothing in DEST is changed or removed,
-# not even with --force: overwriting it would drop the project's own hooks.
+# lacks is added under the same event. The project's own entries are never
+# changed, not even with --force: overwriting would drop its own hooks. The
+# exceptions are hooks the workflow itself used to register: the former bash
+# lint and PHPStan hooks, which the Drupal QA gate replaces, and the gate's
+# skill prompts (pre-edit, skill-used), which are left to a user-level hook.
 # ---------------------------------------------------------------------------
+LEGACY_HOOKS=(post-generation-lint.sh post-session-phpstan.sh)
+
 merge_settings() {
   local src="$1" dest="$2" merged
   local relative_dest="${dest#"$TARGET_DIR"/}"
@@ -247,7 +254,14 @@ merge_settings() {
   fi
 
   if ! merged=$(jq -s '
-      .[0] as $dest | .[1] as $src
+      def legacy: test("post-generation-lint\\.sh|post-session-phpstan\\.sh|drupal-qa/drupal_qa\\.py (pre-edit|skill-used)$");
+      (.[0] | if .hooks then .hooks |= (
+          with_entries(.value |= (
+            map(.hooks |= map(select((.command // "") | legacy | not)))
+            | map(select((.hooks | length) > 0))))
+          | with_entries(select((.value | length) > 0)))
+        else . end) as $dest
+      | .[1] as $src
       | [$dest | .. | objects | select(has("command")) | .command] as $have
       | reduce ($src.hooks // {} | to_entries[]) as $event ($dest;
           reduce $event.value[] as $group (.;
@@ -357,6 +371,10 @@ elif [[ ! -f "$TARGET_DIR/composer.json" ]]; then
   echo "  This does not appear to be a Drupal project." >&2
   echo "  Use --force to skip this check." >&2
   exit 1
+elif grep -Eq '"type"[[:space:]]*:[[:space:]]*"drupal-module"' "$TARGET_DIR/composer.json"; then
+  # A contrib module's own composer.json does not require drupal/core; the
+  # core constraint lives in core_version_requirement in its .info.yml.
+  echo "  ${GREEN}✓ Drupal module detected (\"type\": \"drupal-module\")${RESET}"
 elif ! grep -q '"drupal/core' "$TARGET_DIR/composer.json"; then
   echo "  ${YELLOW}Error: composer.json does not reference drupal/core${RESET}" >&2
   echo "  This does not appear to be a Drupal project." >&2
@@ -368,6 +386,9 @@ fi
 
 if ! command -v jq &>/dev/null; then
   warn "jq not found — the hooks need it. Install: brew install jq (macOS) or apt-get install jq"
+fi
+if ! command -v python3 &>/dev/null; then
+  warn "python3 not found — the Drupal QA gate needs it (3.8 or later). Install: brew install python (macOS) or apt-get install python3"
 fi
 
 # Web root from the scaffold config (drupal/recommended-project uses web/).
@@ -548,13 +569,63 @@ echo "${BOLD}Phase 2: Installing .claude/ directory${RESET}"
 
 merge_settings "$TEMPLATE_DIR/.claude/settings.json" "$TARGET_DIR/.claude/settings.json"
 
-for hook in pre-bash-guard.sh post-generation-lint.sh post-session-phpstan.sh; do
-  install_file "$TEMPLATE_DIR/.claude/hooks/$hook" "$TARGET_DIR/.claude/hooks/$hook" executable
+install_file "$TEMPLATE_DIR/.claude/hooks/pre-bash-guard.sh" "$TARGET_DIR/.claude/hooks/pre-bash-guard.sh" executable
+QA_SRC="$TEMPLATE_DIR/.claude/hooks/drupal-qa"
+QA_DEST="$TARGET_DIR/.claude/hooks/drupal-qa"
+for f in drupal_qa.py ci/cspell.json ci/phpcs.xml.dist toolchain/composer.json toolchain/composer.lock; do
+  install_file "$QA_SRC/$f" "$QA_DEST/$f"
 done
-# Both PHP hooks source this library; without it they exit 1 on every run,
-# which Claude Code treats as a non-blocking error and ignores.
-install_file "$TEMPLATE_DIR/.claude/hooks/lib/php-tools.sh" "$TARGET_DIR/.claude/hooks/lib/php-tools.sh"
 install_file "$TEMPLATE_DIR/.claude/hooks/README.md" "$TARGET_DIR/.claude/hooks/README.md"
+
+# The former bash hooks are no longer registered (merge_settings removed
+# them). Their files may hold local changes, so they are reported, not deleted.
+for old in "${LEGACY_HOOKS[@]}" lib/php-tools.sh; do
+  if [[ -f "$TARGET_DIR/.claude/hooks/$old" ]]; then
+    warn ".claude/hooks/$old is no longer used (the Drupal QA gate replaces it). Delete it when you are sure."
+  fi
+done
+
+# git's own pre-commit hook runs the same gate for commits made outside
+# Claude Code (by hand, other agents). It never replaces a hook it did not
+# write; the gate prints the lines to add instead.
+if git -C "$TARGET_DIR" rev-parse --git-dir &>/dev/null && command -v python3 &>/dev/null; then
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "  ${GRAY}(dry-run) Would install git's pre-commit hook${RESET}"
+  elif out=$(python3 -I "$QA_DEST/drupal_qa.py" install-git-hook "$TARGET_DIR" 2>&1); then
+    log_installed "git pre-commit hook (Drupal QA gate)"
+    INSTALLED=$((INSTALLED + 1))
+  else
+    warn "git pre-commit hook not installed: $out"
+  fi
+fi
+
+# drupal.org CI toolchain: phpcs and PHPStan at the versions drupal.org's
+# GitLab CI installs, only used for projects that include its CI templates.
+if [[ -f "$TARGET_DIR/.gitlab-ci.yml" ]] && grep -q 'include.drupalci.main.yml' "$TARGET_DIR/.gitlab-ci.yml"; then
+  echo ""
+  if [[ -x "$QA_DEST/toolchain/vendor/bin/phpcs" ]]; then
+    echo "  ${GREEN}✓ drupal.org CI toolchain${RESET}"
+  elif [[ "$DRY_RUN" == true ]]; then
+    echo "  ${GRAY}(dry-run) Would offer to install the drupal.org CI toolchain${RESET}"
+  elif [[ "$SKIP_TOOLS" == true ]]; then
+    echo "  ${GRAY}○ drupal.org CI toolchain not installed. Run: composer install --working-dir=.claude/hooks/drupal-qa/toolchain${RESET}"
+  elif ! command -v composer &>/dev/null; then
+    warn "composer not found on the host — install the CI toolchain with: composer install --working-dir=.claude/hooks/drupal-qa/toolchain"
+  else
+    echo "  ${YELLOW}✗ drupal.org CI toolchain${RESET} — phpcs and PHPStan at the versions drupal.org CI runs"
+    echo -n "  Install it (composer install in .claude/hooks/drupal-qa/toolchain)? [Y/n] "
+    read_reply
+    if [[ "$REPLY" =~ ^[Yy]?$ ]]; then
+      if composer install --working-dir="$QA_DEST/toolchain" --no-interaction --no-progress 2>&1 | tail -n 3 | sed 's/^/    /'; then
+        echo "  ${GREEN}✓ drupal.org CI toolchain installed${RESET}"
+      else
+        warn "Installation failed — run: composer install --working-dir=.claude/hooks/drupal-qa/toolchain"
+      fi
+    else
+      echo "  ${GRAY}Skipped. phpcs is then reported as not run for this project.${RESET}"
+    fi
+  fi
+fi
 
 
 # Core's Prettier config at the docroot, as a link so it follows core updates.
@@ -625,7 +696,7 @@ echo ""
 echo "${BOLD}Phase 4: .gitignore${RESET}"
 
 GITIGNORE="$TARGET_DIR/.gitignore"
-for entry in ".claude/site-api.json" ".claude/settings.local.json"; do
+for entry in ".claude/site-api.json" ".claude/settings.local.json" ".claude/hooks/drupal-qa/toolchain/vendor/"; do
   if [[ -f "$GITIGNORE" ]] && grep -qxF "$entry" "$GITIGNORE"; then
     echo "  ${GRAY}✓ $entry already ignored${RESET}"
   elif [[ "$DRY_RUN" == true ]]; then
@@ -648,5 +719,6 @@ fi
 echo ""
 echo "${BOLD}Next steps${RESET}"
 echo "  1. Fill in AGENTS.md. Run every command before you write it down."
-echo "  2. Check the hooks fire: edit a PHP file in a session and watch for the lint output."
+echo "  2. Check the gate fires: edit a PHP file in a session and watch for the Drupal QA output."
+echo "     What it did over time: python3 .claude/hooks/drupal-qa/drupal_qa.py report"
 echo "  3. When an agent needs real service/field/route names: .claude/tools/site-api.sh"
